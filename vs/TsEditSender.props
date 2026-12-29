@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings of all projects: where the libraries are and how to compile. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="UserMacros">
+    <TseRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\'))</TseRoot>
+    <TseVersion>0.1.0</TseVersion>
+    <!-- Both versions of Visual Studio share the projects, but not their results -->
+    <TseStudio>$(VisualStudioVersion)</TseStudio>
+    <TseStudio Condition="'$(VisualStudioVersion)'=='17.0'">2022</TseStudio>
+    <TseStudio Condition="'$(VisualStudioVersion)'=='18.0'">2026</TseStudio>
+  </PropertyGroup>
+  <!-- Other places for the libraries: in this file (not in git) or in environment variables of the same name -->
+  <Import Project="$(MSBuildThisFileDirectory)local.props" Condition="Exists('$(MSBuildThisFileDirectory)local.props')" />
+  <PropertyGroup Label="UserMacros">
+    <TseQtDir Condition="'$(TseQtDir)'==''">C:\Qt\6.8.3\msvc2022_64</TseQtDir>
+    <TseFFmpegDir Condition="'$(TseFFmpegDir)'==''">$(TseRoot)deps\ffmpeg</TseFFmpegDir>
+    <TseQtDir>$([MSBuild]::EnsureTrailingSlash('$(TseQtDir)'))</TseQtDir>
+    <TseFFmpegDir>$([MSBuild]::EnsureTrailingSlash('$(TseFFmpegDir)'))</TseFFmpegDir>
+    <TseQtDebug Condition="'$(Configuration)'=='Debug'">d</TseQtDebug>
+    <!-- FFmpeg is optional: without it the editor shows no pictures -->
+    <TseHasFFmpeg Condition="Exists('$(TseFFmpegDir)include\libavcodec\avcodec.h')">true</TseHasFFmpeg>
+  </PropertyGroup>
+  <PropertyGroup>
+    <!-- The output folder has everything that is needed to run -->
+    <OutDir>$(TseRoot)out\vs$(TseStudio)\$(Configuration)\</OutDir>
+    <IntDir>$(TseRoot)out\vs$(TseStudio)\obj\$(Configuration)\$(ProjectName)\</IntDir>
+    <TseMocDir>$(IntDir)moc\</TseMocDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatAngleIncludeAsExternal>true</TreatAngleIncludeAsExternal>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
+      <AdditionalOptions>/utf-8 /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>WIN32;_WIN64;NOMINMAX;_CRT_SECURE_NO_WARNINGS;TSE_VERSION="$(TseVersion)";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(TseRoot)core\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>ws2_32.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <!-- TseUseFFmpeg and TseUseQt are set by the projects -->
+  <ItemDefinitionGroup Condition="'$(TseUseFFmpeg)'=='true' And '$(TseHasFFmpeg)'=='true'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(TseFFmpegDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>TSE_WITH_FFMPEG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(TseFFmpegDir)lib\msvc;$(TseFFmpegDir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>avcodec.lib;swscale.lib;avutil.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(TseUseQt)'=='true'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(TseMocDir);$(TseRoot)app\src;$(TseQtDir)include;$(TseQtDir)include\QtCore;$(TseQtDir)include\QtGui;$(TseQtDir)include\QtWidgets;$(TseQtDir)include\QtNetwork;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>QT_CORE_LIB;QT_GUI_LIB;QT_WIDGETS_LIB;QT_NETWORK_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(TseQtDir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>Qt6Core$(TseQtDebug).lib;Qt6Gui$(TseQtDebug).lib;Qt6Widgets$(TseQtDebug).lib;Qt6Network$(TseQtDebug).lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(TseUseQt)'=='true' And '$(Configuration)'=='Release'">
+    <ClCompile>
+      <PreprocessorDefinitions>QT_NO_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

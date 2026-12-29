@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Build steps that Visual Studio does not have itself: Qt's moc, and collecting the DLLs next
+     to the program. No extension is needed. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="TseCheckLibraries" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(TseUseQt)'=='true' And !Exists('$(TseQtDir)bin\moc.exe')"
+           Text="Qt 6 for MSVC is not in $(TseQtDir). See 'Windows' in README.md." />
+    <Message Condition="'$(TseUseFFmpeg)'=='true' And '$(TseHasFFmpeg)'!='true'" Importance="high"
+             Text="FFmpeg is not in $(TseFFmpegDir): the editor will show no pictures." />
+  </Target>
+
+  <!-- Every header of the project with Q_OBJECT goes through moc; the results are compiled together as mocs.cpp -->
+  <ItemGroup Condition="'$(TseUseQt)'=='true'">
+    <ClCompile Include="$(TseMocDir)mocs.cpp" Visible="false" />
+  </ItemGroup>
+  <Target Name="TseFindQtSources" Condition="'$(TseUseQt)'=='true'">
+    <MakeDir Directories="$(TseMocDir)" />
+    <ItemGroup>
+      <TseMoc Include="@(ClInclude)" Condition="'%(FullPath)'!='' And $([System.IO.File]::ReadAllText('%(FullPath)').Contains('Q_OBJECT'))">
+        <Result>moc_%(Filename).cpp</Result>
+      </TseMoc>
+      <TseMocIncluded Include="@(TseMoc->'%(Result)')" />
+    </ItemGroup>
+  </Target>
+  <Target Name="TseRunMoc" DependsOnTargets="TseFindQtSources" Inputs="%(TseMoc.FullPath)" Outputs="$(TseMocDir)%(TseMoc.Result)">
+    <Exec Condition="'%(TseMoc.Identity)'!=''" StandardOutputImportance="low"
+          Command="&quot;$(TseQtDir)bin\moc.exe&quot; --compiler-flavor=msvc -DWIN32 -D_WIN32 -D_WIN64 &quot;-I$(TseRoot)core\include&quot; &quot;-I$(TseQtDir)include&quot; &quot;-I$(TseQtDir)include\QtCore&quot; &quot;-I$(TseQtDir)include\QtWidgets&quot; &quot;%(TseMoc.FullPath)&quot; -o &quot;$(TseMocDir)%(TseMoc.Result)&quot;" />
+  </Target>
+  <Target Name="TseQtSources" BeforeTargets="ClCompile" DependsOnTargets="TseRunMoc" Condition="'$(TseUseQt)'=='true'">
+    <WriteLinesToFile File="$(TseMocDir)mocs.cpp" Lines="// Results of moc;@(TseMocIncluded->'#include &quot;%(Identity)&quot;')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+  <Target Name="TseCleanQtSources" AfterTargets="Clean" Condition="'$(TseUseQt)'=='true'">
+    <RemoveDir Directories="$(TseMocDir)" />
+  </Target>
+
+  <Target Name="TseCopyFFmpeg" AfterTargets="Link" Condition="'$(TseDeployQt)'=='true' And '$(TseHasFFmpeg)'=='true'">
+    <ItemGroup>
+      <TseDll Include="$(TseFFmpegDir)bin\*.dll" Exclude="$(TseFFmpegDir)bin\avdevice*.dll;$(TseFFmpegDir)bin\avfilter*.dll;$(TseFFmpegDir)bin\avformat*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(TseDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="TseDeployQt" AfterTargets="Link" Condition="'$(TseDeployQt)'=='true'" Inputs="$(TargetPath)" Outputs="$(IntDir)windeployqt.stamp">
+    <Exec StandardOutputImportance="low"
+          Command="&quot;$(TseQtDir)bin\windeployqt.exe&quot; --$(Configuration.ToLower()) --no-translations --no-compiler-runtime --no-system-d3d-compiler --no-opengl-sw &quot;$(TargetPath)&quot;" />
+    <Touch Files="$(IntDir)windeployqt.stamp" AlwaysCreate="true" />
+  </Target>
+</Project>
