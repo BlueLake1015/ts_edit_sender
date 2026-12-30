@@ -96,32 +96,24 @@ another program.
 
 ### Windows
 
-Visual Studio 2022 or 2026 with "Desktop development with C++", and Qt 6 for MSVC in
-`C:\Qt\6.8.3\msvc2022_64`. Open `TsEditSender_vs2022.sln` or `TsEditSender_vs2026.sln` and build.
-The program is then in `out\vs2022\Release` or `out\vs2026\Release` with all its DLLs. Other
-computers also need the Visual C++ Redistributable.
+Visual Studio 2022 or 2026 with **Desktop development with C++**, and Qt 6.8.3 for MSVC in
+`C:\Qt\6.8.3\msvc2022_64`. For the pictures in the editor also a shared build of FFmpeg 6.1 or
+later in `deps\ffmpeg`; without it everything else works.
 
-The pictures in the editor need a shared build of FFmpeg 6.1 or later with `include`, `lib` and
-`bin` in `deps\ffmpeg`. Without it everything else works. FFmpeg builds with x264 or x265 are
-under the GPL, which then applies to the whole program when you pass it on.
+1. Open `TsEditSender_vs2022.sln` or `TsEditSender_vs2026.sln`.
+2. Choose **Release** and **x64**, then **Build > Build Solution**.
+3. Start `out\vs2022\Release\TsEditSender.exe` or `out\vs2026\Release\TsEditSender.exe`. All DLLs
+   are next to it.
 
-Other folders go into `vs\local.props`, which is not in git:
+`scripts\build.bat 2022` or `scripts\build.bat 2026` builds and tests on the command line.
 
-```xml
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <PropertyGroup>
-    <TseQtDir>D:\Qt\6.8.3\msvc2022_64</TseQtDir>
-    <TseFFmpegDir>D:\ffmpeg</TseFFmpegDir>
-  </PropertyGroup>
-</Project>
-```
+**[docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md)** has every step from an empty computer: what to
+install, other folders for Qt and FFmpeg, CMake, tests, passing the program on, and what to do
+about errors.
 
-`scripts\build.bat 2022` or `2026` builds and tests on the command line.
-`scripts/build_windows.sh` does the same from Linux over ssh, with both versions side by side. The
-computer to use goes into `scripts/windows.local`, see the start of the script.
-
-The projects in `vs/` are written by `scripts/make_vs_projects.py` from the CMake files. Run it
-after adding a file.
+From Linux, `scripts/build_windows.sh` does the same on a Windows computer over ssh, with both
+versions side by side. The computer to use goes into `scripts/windows.local`, see the start of the
+script.
 
 ### Linux
 

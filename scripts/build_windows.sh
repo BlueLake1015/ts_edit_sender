@@ -2,7 +2,7 @@
 # Copies the sources to a Windows computer, builds them there with Visual Studio 2022 and 2026
 # side by side and runs the tests.
 #
-#   scripts/build_windows.sh [solution|cmake] [2022] [2026]
+#   scripts/build_windows.sh [solution|cmake] [Release|Debug] [2022] [2026]
 #
 # WIN_HOST (user@address) and WIN_KEY (ssh key) say which computer, WIN_DIR the folder there and
 # WIN_FFMPEG its FFmpeg, for the pictures in the editor. They come from the environment or from
@@ -15,10 +15,12 @@ key=${WIN_KEY:-$HOME/.ssh/id_rsa}
 dir=${WIN_DIR:-C:/ts_edit_sender}
 ffmpeg=${WIN_FFMPEG:-}
 how=solution
+config=Release
 years=()
 for a in "$@"; do
     case $a in
         solution|cmake) how=$a ;;
+        Release|Debug) config=$a ;;
         2022|2026) years+=("$a") ;;
         *) echo "Not known: $a" >&2; exit 2 ;;
     esac
@@ -32,14 +34,14 @@ tar -cf - --exclude='./build*' --exclude=./out --exclude=./.git --exclude=./dist
 
 logs=$(mktemp -d)
 for y in "${years[@]}"; do
-    remote "${ffmpeg:+set TseFFmpegDir=$ffmpeg&& }cd /d $win\\src && scripts\\build.bat $y $how" >"$logs/$y" 2>&1 &
+    remote "${ffmpeg:+set TseFFmpegDir=$ffmpeg&& }cd /d $win\\src && scripts\\build.bat $y $how $config" >"$logs/$y" 2>&1 &
     pids[$y]=$!
 done
 status=0
 for y in "${years[@]}"; do
     wait "${pids[$y]}"; code=$?
     [ $code -eq 0 ] || status=1
-    echo "===== Visual Studio $y, $how: $([ $code -eq 0 ] && echo ok || echo "FAILED ($code)")"
+    echo "===== Visual Studio $y, $how, $config: $([ $code -eq 0 ] && echo ok || echo "FAILED ($code)")"
     tr -d '\r' <"$logs/$y" | grep -vE '^\s*$|^\[[0-9]+/[0-9]+\] (Building|Automatic|Linking)|Start +[0-9]+:' | tail -${LINES_SHOWN:-45}
 done
 rm -r "$logs"

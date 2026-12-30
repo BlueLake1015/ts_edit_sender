@@ -25,6 +25,12 @@
     <OutDir>$(TseRoot)out\vs$(TseStudio)\$(Configuration)\</OutDir>
     <IntDir>$(TseRoot)out\vs$(TseStudio)\obj\$(Configuration)\$(ProjectName)\</IntDir>
     <TseMocDir>$(IntDir)moc\</TseMocDir>
+    <!-- Each link starts from nothing and not from what an earlier one left behind (.ilk). A
+         precaution: a Debug build over an old one ended in LNK1235 once, and it could not be
+         repeated. TseIncrementalLink=true turns it on again in Debug; "Edit and Continue"
+         needs it. -->
+    <LinkIncremental>false</LinkIncremental>
+    <LinkIncremental Condition="'$(Configuration)'=='Debug' And '$(TseIncrementalLink)'=='true'">true</LinkIncremental>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -46,6 +52,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile>
       <Optimization>Disabled</Optimization>
+      <DebugInformationFormat Condition="'$(TseIncrementalLink)'!='true'">ProgramDatabase</DebugInformationFormat>
       <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
