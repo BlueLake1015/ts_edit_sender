@@ -114,7 +114,7 @@ build\bin\TsEditSender.exe
 powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1 -Folder out\vs2022\Release
 ```
 
-The last line has to be `20 of 20 test groups passed`. The tests take about 10 seconds and send only to
+The last line has to be `28 of 28 test groups passed`. The tests take about 10 seconds and send only to
 this computer.
 
 ## 6. Use it on another computer

@@ -1,4 +1,5 @@
 // Tests of tscore. Each group runs on its own: tscore_tests <group>
+#include "Standard.h"
 #include "TestStream.h"
 
 #include "tscore/FileSource.h"
@@ -1981,11 +1982,822 @@ static void testControl()
     CHECK(!sender.start(openFiles({files[0]}, options), d, error) && !error.empty());
 }
 
+// ---- The rules of H.222.0 ----
+
+// Nothing may be wrong, in the source neither: else the test would say nothing
+static test::Verdict conforms(const Bytes &s, const test::Rules &rules = {}, int line = __builtin_LINE())
+{
+    const test::Verdict v = test::checkStandard(s, rules);
+    if (!v.violations.empty())
+        std::printf("line %d:\n%s", line, v.text().c_str());
+    check(!s.empty() && v.violations.empty(), "the stream follows the standard", line);
+    return v;
+}
+
+static Bytes play(const std::vector<FileIndexPtr> &files, const FileSourceOptions &options = {})
+{
+    auto source = openFiles(files, options);
+    if (!source->error().empty())
+        std::printf("%s\n", source->error().c_str());
+    return run(*source);
+}
+
+static FileSourceOptions keeping(RateMode rate, std::int64_t bitrate = 0, int loops = 1)
+{
+    FileSourceOptions o;
+    o.rate = rate;
+    o.bitrate = bitrate;
+    o.loops = loops;
+    return o;
+}
+
+// A PMT with the video on 0x100 and what else is given
+static Bytes pmtSection(const std::vector<PmtStream> &streams, int version = 0, int pcrPid = 0x100, const Bytes &descriptors = {})
+{
+    Bytes s{2, 0xB0, 0, 0, 1, static_cast<std::uint8_t>(0xC1 | (version << 1)), 0, 0, static_cast<std::uint8_t>(0xE0 | (pcrPid >> 8)), static_cast<std::uint8_t>(pcrPid),
+            static_cast<std::uint8_t>(0xF0 | (descriptors.size() >> 8)), static_cast<std::uint8_t>(descriptors.size())};
+    s.insert(s.end(), descriptors.begin(), descriptors.end());
+    for (const PmtStream &e : streams) {
+        s.insert(s.end(), {static_cast<std::uint8_t>(e.type), static_cast<std::uint8_t>(0xE0 | (e.pid >> 8)), static_cast<std::uint8_t>(e.pid),
+                           static_cast<std::uint8_t>(0xF0 | (e.descriptors.size() >> 8)), static_cast<std::uint8_t>(e.descriptors.size())});
+        s.insert(s.end(), e.descriptors.begin(), e.descriptors.end());
+    }
+    return test::withCrc(s);
+}
+
+static const Bytes kEnglish{0x0A, 4, 'e', 'n', 'g', 0}, kGerman{0x0A, 4, 'd', 'e', 'u', 0};
+
+static void testStandard()
+{
+    StreamOptions o;
+    o.frames = 300;
+    test::Rules rules;
+    rules.videoBuffer = 125'000; // 1 s of 1 Mbit/s
+    const Bytes good = test::makeStream(o);
+
+    PART("the check finds what is wrong");
+    conforms(good, rules);
+    auto with = [&](const test::Filter &filter) {
+        std::uint64_t n = 0;
+        Bytes s = good;
+        for (std::size_t i = 0; i < s.size(); i += 188)
+            if (!filter(n++, s.data() + i))
+                makeNullPacket(s.data() + i);
+        return test::checkStandard(s, rules);
+    };
+    auto pid = [](const std::uint8_t *p) { return packetPid(p); };
+    CHECK(with([&](std::uint64_t n, std::uint8_t *p) { return n != 5000 || pid(p) != 0x100 || !packetHasPayload(p); }).has("continuity_counter")
+          || with([&](std::uint64_t n, std::uint8_t *p) { return n != 5001 || pid(p) != 0x100; }).has("continuity_counter"));
+    CHECK(with([&](std::uint64_t n, std::uint8_t *p) { if (n > 4000 && n < 5000) removePcr(p); return true; }).has("100 ms"));
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) { if (pid(p) == 0x1000) p[20] ^= 1; return true; }).has("CRC"));
+    CHECK(with([&](std::uint64_t n, std::uint8_t *p) { if (n > 5000 && packetHasPcr(p)) setPacketPcr(p, packetPcr(p) + 40 * kSecond); return true; }).has("without discontinuity_indicator"));
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) { if (packetHasPcr(p)) setPacketPcr(p, packetPcr(p) + 480 * kMillisecond); return true; }).has("not complete at its DTS"));
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) { if (packetHasPcr(p)) setPacketPcr(p, packetPcr(p) - kSecond); return true; }).has("coded frames overflows"));
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) {
+        if (pid(p) == 0x101 && packetUnitStart(p))
+            p[packetPayloadOffset(p) + 7] &= 0x3F;
+        return true;
+    }).has("700 ms") == false); // without any PTS there is nothing to measure...
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) {
+        if (pid(p) == 0x101 && packetUnitStart(p))
+            p[packetPayloadOffset(p) + 7] &= 0x3F;
+        return true;
+    }).has("no PTS")); // ...but the first one is missing
+    CHECK(with([&](std::uint64_t, std::uint8_t *p) { if (pid(p) == 0x1000) p[2] = 1; return true; }).has("without PMT"));
+
+    PART("cut");
+    FileIndexPtr f = scan("std.ts", good);
+    for (bool exact : {false, true})
+        for (bool constant : {true, false}) {
+            Timeline t = single({clipOf(f, 3.3, 8.7, exact)});
+            t.mux.constantRate = constant;
+            conforms(render(t), rules);
+        }
+    PART("join of streams with other fillings of the buffer");
+    StreamOptions p = o;
+    p.delay = 0.95;
+    p.firstNumber = 1000;
+    p.firstPcr = kPcrWrap - 5 * kSecond;
+    FileIndexPtr g = scan("std2.ts", test::makeStream(p));
+    conforms(test::load(g->path), rules);
+    Timeline t = single({clipOf(f, 1, 4), clipOf(g, 2, 7), clipOf(f, 6, 9), clipOf(g)});
+    conforms(render(t), rules);
+    t.mux.startPcr = kPcrWrap - 8 * kSecond;
+    conforms(render(t, 3), rules);
+    PART("merge");
+    Timeline m = single({clipOf(f, 2, 9)});
+    m.tracks.resize(3);
+    m.tracks[1].clips = {clipOf(g, 1, 8)};
+    m.tracks[2].clips = {clipOf(f, 0, 3), clipOf(g, 0, 4)};
+    conforms(render(m), rules);
+    m.mux.bitrate = 12'000'000;
+    conforms(render(m), rules);
+    PART("a rate at which frames have to wait, but the sound not too long");
+    int waiting = 0;
+    for (std::int64_t rate = 3'240'000; rate < 3'420'000; rate += 20'000) {
+        m.mux.bitrate = rate;
+        std::string error;
+        const TimelinePlanPtr plan = planTimeline(m, false, error);
+        if (!plan || !plan->warnings.empty() || plan->delay < 25 * kMillisecond || plan->delay > 250 * kMillisecond)
+            continue;
+        ++waiting;
+        conforms(render(m));
+    }
+    CHECK(waiting > 1);
+    PART("packets kept");
+    for (const FileSourceOptions &options : {keeping(RateMode::Source), keeping(RateMode::Source, 0, 3), keeping(RateMode::Constant, 2'500'000, 2), keeping(RateMode::Constant, 1'700'000), keeping(RateMode::Variable)})
+        conforms(play({f}, options), rules);
+    p.delay = o.delay;
+    conforms(play({f, scan("std3.ts", test::makeStream(p))}, keeping(RateMode::Source, 0, 2)), rules);
+    // Between files with other delays there are no pictures for a moment, and at a rate that is only just
+    // enough everything has to wait longer in the receiver: the packets keep their order
+    test::Rules most = rules;
+    most.intervals = false;
+    conforms(play({f, g}, keeping(RateMode::Source, 0, 2)), most);
+    most = rules;
+    most.buffers = false;
+    conforms(play({f}, keeping(RateMode::Constant, 1'300'000)), most);
+}
+
+// Tables that change or are long
+static void testTables()
+{
+    StreamOptions o;
+    o.frames = 300; // 12 s
+    const Bytes plain = test::makeStream(o);
+    const std::uint64_t half = plain.size() / 188 / 2;
+    std::vector<int> video(300);
+    for (int i = 0; i < 300; ++i)
+        video[static_cast<std::size_t>(i)] = i;
+    auto shown = [](const Demuxed &d, int number) {
+        std::vector<int> n = numbers(d, number);
+        std::sort(n.begin(), n.end());
+        return n;
+    };
+    PART("the sound moves to another PID and speaks another language");
+    // The new PMT comes a little before the first packet that needs it
+    const Bytes first = pmtSection({{0x1B, 0x100, {}}, {0x0F, 0x101, kEnglish}}), second = pmtSection({{0x1B, 0x100, {}}, {0x0F, 0x105, kGerman}}, 1);
+    auto follow = [&](int from, int to, const Bytes &before, const Bytes &after, bool key = false, std::uint64_t early = 0) {
+        std::uint64_t at = 0;
+        for (std::uint64_t n = half; !at; ++n)
+            if (const std::uint8_t *p = plain.data() + n * 188; packetPid(p) == from && packetUnitStart(p) && (!key || packetRandomAccess(p)))
+                at = n;
+        std::uint64_t table = at - early; // it takes the place of the last null packet before
+        while (packetPid(plain.data() + table * 188) != kNullPid)
+            --table;
+        while (packetPid(plain.data() + table * 188) == kNullPid)
+            --table;
+        bool told = false;
+        return test::Rewriter::run(plain, [&](std::uint64_t n, std::uint8_t *p, test::Rewriter &r) {
+            if (n >= table && !told) {
+                told = true;
+                r.section(0x1000, after);
+            }
+            if (packetPid(p) == 0x1000) {
+                r.section(0x1000, n < table ? before : after);
+                return false;
+            }
+            if (n >= at && packetPid(p) == from)
+                setPacketPid(p, to);
+            return true;
+        });
+    };
+    Bytes s = follow(0x101, 0x105, first, second);
+    conforms(s);
+    FileIndexPtr f = scan("pmt1.ts", s);
+    CHECK(f->programs[0].streams.size() == 3 && f->programs[0].pmts.size() == 2);
+    Bytes out = render(single({clipOf(f)}));
+    test::Verdict v = conforms(out);
+    CHECK((v.pmtVersions == std::vector<int>{0, 1}));
+    Demuxed d = test::demux(out);
+    checkClean(d);
+    CHECK(shown(d, 0x100) == video && d.sections[0x1000].size() == 2);
+    std::vector<int> sound = numbers(d, 0x101), rest = numbers(d, 0x105);
+    CHECK(!sound.empty() && !rest.empty());
+    sound.insert(sound.end(), rest.begin(), rest.end());
+    CHECK(sound == numbers(test::demux(plain), 0x101));
+    auto has = [&](const Bytes &x, const Bytes &descriptor) { return std::search(x.begin(), x.end(), descriptor.begin(), descriptor.end()) != x.end(); };
+    CHECK(has(d.sections[0x1000][0], kEnglish) && !has(d.sections[0x1000][0], kGerman) && has(d.sections[0x1000][1], kGerman) && !has(d.sections[0x1000][1], kEnglish));
+    // Only before, only after, and both in the wrong order
+    d = test::demux(render(single({clipOf(f, 1, 4)})));
+    CHECK(d.sections[0x1000].size() == 1 && has(d.sections[0x1000][0], kEnglish) && !d.pes.count(0x105));
+    d = test::demux(render(single({clipOf(f, 8, 11)})));
+    CHECK(d.sections[0x1000].size() == 1 && has(d.sections[0x1000][0], kGerman) && !has(d.sections[0x1000][0], kEnglish));
+    conforms(render(single({clipOf(f, 8, 11), clipOf(f, 1, 7), clipOf(f, 5, 8)})));
+    conforms(render(single({clipOf(f, 3, 9)}), 3));
+    for (const FileSourceOptions &options : {keeping(RateMode::Source, 0, 3), keeping(RateMode::Constant, 2'500'000, 2), keeping(RateMode::Variable, 0, 2)}) {
+        v = conforms(play({f}, options));
+        CHECK(static_cast<int>(v.pmtVersions.size()) == 2 * options.loops);
+    }
+    // Another file after this one: its version is not one of those that were there
+    FileIndexPtr g = scan("pmt1b.ts", plain);
+    conforms(play({f, g}, keeping(RateMode::Source, 0, 2)));
+
+    PART("the type changes and the PID stays");
+    s = follow(0x101, 0x101, first, pmtSection({{0x1B, 0x100, {}}, {0x06, 0x101, {5, 4, 'T', 'E', 'S', 'T'}}}, 1));
+    f = scan("pmt2.ts", s);
+    CHECK(f->programs[0].streams.size() == 3 && f->programs[0].streams[1].codec == Codec::AacAdts && f->programs[0].streams[2].codec == Codec::PrivateData);
+    out = render(single({clipOf(f)}));
+    conforms(out);
+    d = test::demux(out);
+    CHECK(d.sections[0x1000].size() == 2 && d.pes.size() == 3); // each type has a PID of its own
+    sound.clear();
+    for (const auto &[number, pes] : d.pes)
+        if (number != 0x100)
+            for (const test::Pes &x : pes)
+                sound.insert(sound.end(), x.numbers.begin(), x.numbers.end());
+    std::sort(sound.begin(), sound.end());
+    CHECK(sound == numbers(test::demux(plain), 0x101));
+    d = test::demux(play({f}));
+    checkClean(d);
+    CHECK(d.pes[0x101].size() == test::demux(plain).pes[0x101].size());
+
+    PART("the picture moves, and the clock with it");
+    s = follow(0x100, 0x200, first, pmtSection({{0x1B, 0x200, {}}, {0x0F, 0x101, kEnglish}}, 1, 0x200), true);
+    conforms(s);
+    f = scan("pmt3.ts", s);
+    CHECK(f->programs[0].streams.size() == 2 && f->programs[0].streams[0].parts.size() == 2 && f->programs[0].streams[0].units.size() == 300);
+    CHECK(f->programs[0].clockReport.discontinuities == 0 && f->programs[0].clockReport.maxInterval < 50 * kMillisecond);
+    out = render(single({clipOf(f)}));
+    conforms(out);
+    d = test::demux(out);
+    checkClean(d);
+    checkVideo(d, 0x100, 300);
+    CHECK(shown(d, 0x100) == video && d.sections[0x1000].size() == 1); // for the receiver nothing happens
+    for (const FileSourceOptions &options : {keeping(RateMode::Source, 0, 2), keeping(RateMode::Constant, 2'500'000, 2), keeping(RateMode::Variable)}) {
+        out = play({f}, options);
+        conforms(out);
+        d = test::demux(out);
+        EQUAL(d.pes[0x100].size() + d.pes[0x200].size(), 300u * static_cast<unsigned>(options.loops));
+    }
+
+    PART("announced long before");
+    // Half a second in which the old PID goes on although the PMT does not have it any more
+    s = follow(0x100, 0x200, first, pmtSection({{0x1B, 0x200, {}}, {0x0F, 0x105, kGerman}}, 1, 0x200), true, 665);
+    f = scan("pmt3b.ts", s);
+    CHECK(f->programs[0].streams[0].units.size() == 300 && f->programs[0].clockReport.maxInterval < 50 * kMillisecond);
+    // The sound goes on although it is not in the PMT any more: two seconds of it count
+    const StreamInfo &gone = f->programs[0].streams[1];
+    const Ticks after = f->programs[0].clock.at(gone.units.back().packet) - f->programs[0].clock.at(f->programs[0].pmts[1].packet);
+    CHECK(gone.pid == 0x101 && after > kSecond && after < 2.2 * kSecond);
+    out = render(single({clipOf(f)}));
+    conforms(out);
+    checkVideo(test::demux(out), 0x100, 300);
+    d = test::demux(play({f}, keeping(RateMode::Source, 0, 2)));
+    checkClean(d);
+    std::vector<std::int64_t> steps;
+    for (int number : {0x100, 0x200})
+        for (const test::Pes &x : d.pes[number])
+            steps.push_back(wrapDiff(x.dts, d.pes[0x100][0].dts, kPtsWrap));
+    std::sort(steps.begin(), steps.end());
+    CHECK(steps.size() == 600 && steps[1] == 3600 && steps[299] == 299 * 3600 && steps[599] - steps[300] == 299 * 3600);
+
+    PART("the PMT moves to another PID");
+    const auto pat = [](int number, int version) { return test::withCrc({0, 0xB0, 0, 0, 1, static_cast<std::uint8_t>(0xC1 | (version << 1)), 0, 0, 0, 1, static_cast<std::uint8_t>(0xE0 | (number >> 8)), static_cast<std::uint8_t>(number)}); };
+    s = test::Rewriter::run(plain, [&](std::uint64_t n, std::uint8_t *p, test::Rewriter &r) {
+        if (packetPid(p) == 0)
+            r.section(0, n < half ? pat(0x1000, 0) : pat(0x1100, 1));
+        else if (packetPid(p) == 0x1000)
+            r.section(n < half ? 0x1000 : 0x1100, first);
+        else
+            return true;
+        return false;
+    });
+    f = scan("pmt4.ts", s);
+    CHECK(f->programs.size() == 1 && f->programs[0].streams.size() == 2 && f->programs[0].streams[0].units.size() == 300);
+    out = render(single({clipOf(f)}));
+    conforms(out);
+    checkVideo(test::demux(out), 0x100, 300);
+    checkClean(test::demux(play({f}, keeping(RateMode::Source, 0, 2))));
+
+    PART("long tables, and other ones after them");
+    // 24 streams with descriptors: 800 bytes; the second half has others, so that all together would be too long
+    auto longPmt = [](int from, int version) {
+        std::vector<PmtStream> all{{0x1B, 0x100, {}}, {0x0F, 0x101, kEnglish}};
+        for (int i = 0; i < 24; ++i) {
+            Bytes more{5, 4, 'T', 'E', 'S', 'T', 0x0A, 4, 'd', 'e', 'u', 0, 0xF0, 14};
+            more.resize(28, 0x55);
+            all.push_back({6, from + i, more});
+        }
+        return pmtSection(all, version);
+    };
+    int turn = 0, tables = 0;
+    s = test::Rewriter::run(plain, [&](std::uint64_t n, std::uint8_t *p, test::Rewriter &r) {
+        if (packetPid(p) == 0x1000) {
+            if (++tables % 2) // every 200 ms is enough
+                r.section(0x1000, longPmt(n < half ? 0x300 : 0x400, n >= half));
+            return false;
+        }
+        if (n % 40 == 0 && (n < half - 200 || n > half + 400) && n > 200)
+            r.packet(test::smallPes((n < half ? 0x300 : 0x400) + turn++ % 24, 0xBD, Bytes(100, 0x77)));
+        return true;
+    });
+    conforms(s);
+    f = scan("pmt5.ts", s);
+    EQUAL(f->programs[0].streams.size(), 50);
+    for (std::int64_t bitrate : {0, 5'000'000, 12'000'000, 40'000'000}) {
+        Timeline t = single({clipOf(f, 2, 11)});
+        t.mux.bitrate = bitrate;
+        v = conforms(render(t));
+        CHECK(v.tableBuffer > 300 && v.pmtVersions.size() == 2);
+    }
+    conforms(play({f}));
+
+    PART("a stream waits for the PMT that has it");
+    bool told = false;
+    s = test::Rewriter::run(plain, [&](std::uint64_t n, std::uint8_t *p, test::Rewriter &r) {
+        if (n > half && !told) {
+            told = true;
+            r.section(0x1000, longPmt(0x400, 1));
+            for (int i = 0; i < 24; ++i) // at once
+                r.packet(test::smallPes(0x400 + i, 0xBD, Bytes(100, 0x77)));
+        }
+        if (packetPid(p) != 0x1000)
+            return true;
+        if (!told || n > half + 400)
+            r.section(0x1000, told ? longPmt(0x400, 1) : first);
+        return false;
+    });
+    test::Rules fast;
+    fast.buffers = false; // of the source: these tables come every 100 ms
+    conforms(s, fast);
+    f = scan("pmt6.ts", s);
+    for (std::int64_t bitrate : {0, 5'000'000, 20'000'000}) {
+        Timeline t = single({clipOf(f, 2, 11)});
+        t.mux.bitrate = bitrate;
+        conforms(render(t));
+    }
+
+    PART("names of many programs");
+    Timeline many;
+    for (int i = 0; i < 24; ++i) {
+        Track t;
+        t.clips = {clipOf(g, 0, 1)};
+        t.name = "Program with a long name " + std::to_string(i) + std::string(60, 'x');
+        many.tracks.push_back(t);
+    }
+    out = render(many);
+    conforms(out);
+    f = scan("many.ts", out);
+    CHECK(f->programs.size() == 24 && f->programs[23].name == many.tracks[23].name && f->programs[0].name == many.tracks[0].name);
+
+    PART("all stream types of the standard have a name");
+    for (int type = 1; type <= 0x36; ++type)
+        CHECK(codecFromPmt(type, {}, {}) != Codec::Unknown);
+    CHECK(codecFromPmt(0x7F, {}, {}) == Codec::Ipmp && codecFromPmt(0x27, {}, {}) == Codec::Temi && codecFromPmt(0x1D, {}, {}) == Codec::TimedText);
+    CHECK(codecFromPmt(0x12, {}, {}) == Codec::Mpeg4Sl && codecFromPmt(0x1A, {}, {}) == Codec::Ipmp);
+}
+
+// Encrypted programs: nothing in them can be changed, and the keys have to come along
+static void testEncrypted()
+{
+    StreamOptions o;
+    o.frames = 300;
+    const Bytes plain = test::makeStream(o);
+    // ECMs on 0x600, EMMs on 0x500, a CAT
+    const Bytes ca{9, 4, 0x0B, 0, 0xE6, 0}, cat = test::withCrc({1, 0xB0, 0, 0xFF, 0xFF, 0xC1, 0, 0, 9, 4, 0x0B, 0, 0xE5, 0});
+    const Bytes pmt = pmtSection({{0x1B, 0x100, {}}, {0x0F, 0x101, kEnglish}}, 0, 0x100, ca);
+    const std::uint64_t packets = plain.size() / 188;
+    int ecms = 0;
+    auto encrypted = [&](std::uint64_t from) { // what comes before is in the clear
+        Bytes s = test::Rewriter::run(plain, [&](std::uint64_t n, std::uint8_t *p, test::Rewriter &r) {
+            if (n % 130 == 0) {
+                r.section(0x600, test::withCrc({0x80, 0x30, 0, 1, 2, 3, static_cast<std::uint8_t>(++ecms), 5}));
+                r.section(0x500, test::withCrc({0x82, 0x30, 0, 1, 2, 3, 4, 5}));
+            }
+            if (n % 650 == 30)
+                r.section(1, cat);
+            if (packetPid(p) != 0x1000)
+                return true;
+            r.section(0x1000, pmt);
+            return false;
+        });
+        Bytes clear(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(from * 188)), rest(s.begin() + static_cast<std::ptrdiff_t>(from * 188), s.end());
+        test::crypt(rest, 0x100);
+        test::crypt(rest, 0x101);
+        clear.insert(clear.end(), rest.begin(), rest.end());
+        return clear;
+    };
+    auto decrypted = [](Bytes s, int video = 0x100, int audio = 0x101) {
+        for (std::size_t i = 0; i < s.size(); i += 188)
+            if (std::uint8_t *p = s.data() + i; packetScrambling(p)) {
+                CHECK(packetPid(p) == video || packetPid(p) == audio);
+                for (int k = packetPayloadOffset(p); k < kPacketSize; ++k)
+                    p[k] ^= 0x5C;
+                p[3] &= 0x3F;
+            }
+        return s;
+    };
+    const Demuxed source = test::demux(plain);
+    // After decryption each frame must be there in time, and its stamps are the ones of the file
+    auto original = [&](const Demuxed &d, int pid, int from) {
+        std::map<int, std::pair<std::int64_t, std::int64_t>> stamps;
+        for (const test::Pes &p : source.pes.at(from))
+            stamps[p.numbers.at(0)] = {p.pts, p.dts};
+        bool same = true;
+        for (const test::Pes &p : d.pes.at(pid))
+            same = same && stamps[p.numbers.at(0)] == std::pair{p.pts, p.dts};
+        return same;
+    };
+
+    PART("cut");
+    const Bytes all = encrypted(0);
+    conforms(all);
+    conforms(decrypted(all));
+    FileIndexPtr f = scan("enc.ts", all);
+    CHECK(f->programs[0].encrypted() && f->programs[0].streams[0].units.size() == 300 && f->programs[0].keys.size() == 1 && f->entitlements.size() == 1);
+    CHECK(std::abs(toSeconds(f->programs[0].duration) - 12) < 0.3);
+    TimelinePlanPtr plan;
+    Timeline t = single({clipOf(f, 3, 8)});
+    t.mux.startPcr = 5 * kSecond; // cannot be kept
+    Bytes out = render(t, 1, &plan);
+    conforms(out);
+    CHECK(!plan->warnings.empty());
+    conforms(decrypted(out));
+    Demuxed d = test::demux(decrypted(out));
+    checkClean(d);
+    EQUAL(d.pes[0x100].size(), 125);
+    CHECK(d.pes[0x100][0].type == 'I' && d.pes[0x100][0].numbers.at(0) == 75 && original(d, 0x100, 0x100) && original(d, 0x101, 0x101));
+    CHECK(d.sections.count(0x600) && d.sections[0x600].size() > 20 && d.sections.count(0x500) && d.sections.count(1));
+
+    PART("merge");
+    StreamOptions other = o;
+    other.firstNumber = 1000;
+    FileIndexPtr g = scan("clear.ts", test::makeStream(other));
+    t = single({clipOf(g, 0, 6)});
+    t.tracks.resize(3);
+    t.tracks[1].clips = {clipOf(f, 2, 7)};
+    t.tracks[2].clips = {clipOf(f, 5, 10)};
+    out = render(t, 1, &plan);
+    conforms(out);
+    int videos[2] = {0, 0};
+    for (int k : {0, 1}) {
+        const ClipPlan &clip = plan->tracks[static_cast<std::size_t>(k) + 1].clips[0];
+        int audio = 0;
+        for (const StreamPlan &p : clip.streams)
+            (p.stream->pid == 0x100 ? videos[k] : p.stream->pid == 0x101 ? audio : ecms) = p.outPid;
+        CHECK(videos[k] != 0x100 && audio != 0x101); // these are taken
+    }
+    Bytes open = out;
+    for (std::size_t i = 0; i < open.size(); i += 188)
+        if (std::uint8_t *p = open.data() + i; packetScrambling(p)) {
+            for (int k = packetPayloadOffset(p); k < kPacketSize; ++k)
+                p[k] ^= 0x5C;
+            p[3] &= 0x3F;
+        }
+    conforms(open);
+    d = test::demux(open);
+    for (int number : videos)
+        CHECK(d.pes[number].size() == 125 && original(d, number, 0x100));
+    checkVideo(d, 0x100, 150);
+
+    PART("a join would need other stamps");
+    std::string error;
+    CHECK(!planTimeline(single({clipOf(f, 0, 3), clipOf(f, 6, 9)}), false, error) && error.find("encrypted") != std::string::npos);
+    CHECK(!planTimeline(single({clipOf(f, 0, 3)}), true, error) && error.find("encrypted") != std::string::npos);
+
+    PART("packets kept: the clock jumps where the file repeats, and says so");
+    for (const FileSourceOptions &options : {keeping(RateMode::Source, 0, 3), keeping(RateMode::Constant, 2'500'000, 3), keeping(RateMode::Variable, 0, 3)}) {
+        out = play({f}, options);
+        test::Verdict v = conforms(out);
+        EQUAL(v.clockJumps, 2);
+        out = decrypted(out);
+        conforms(out);
+        d = test::demux(out);
+        CHECK(d.pes[0x100].size() == 900 && original(d, 0x100, 0x100) && original(d, 0x101, 0x101));
+    }
+
+    PART("only a part is encrypted");
+    f = scan("partly.ts", encrypted(packets / 2));
+    out = render(single({clipOf(f, 1, 4), clipOf(f, 0, 3)})); // before that everything works
+    conforms(out);
+    checkVideo(test::demux(out), 0x100, 150);
+    out = render(single({clipOf(f, 4, 8.9)}));
+    conforms(out);
+    d = test::demux(decrypted(out));
+    checkClean(d);
+    CHECK(d.pes[0x100].size() == 125 && original(d, 0x100, 0x100));
+
+    PART("no marks for key frames");
+    f = scan("unmarked.ts", [&] {
+        Bytes s = all;
+        for (std::size_t i = 0; i < s.size(); i += 188)
+            if (packetRandomAccess(s.data() + i))
+                s[i + 5] &= 0xBF;
+        return s;
+    }());
+    out = render(single({clipOf(f, 3, 8)}));
+    conforms(decrypted(out));
+}
+
+// Missing PCRs and PTS are added, everywhere
+static void testIntervals()
+{
+    StreamOptions o;
+    o.frames = 300;
+    o.firstPcr = kPcrWrap - 6 * kSecond;
+    int pcrs = 0;
+    auto few = [&](bool pcr, bool pts) {
+        return test::makeStream(o, [&, pcr, pts](std::uint64_t, std::uint8_t *p) {
+            if (pcr && packetHasPcr(p) && pcrs++ % 5) {
+                if (packetHasPayload(p))
+                    removePcr(p);
+                else
+                    makeNullPacket(p);
+            }
+            const int off = packetPayloadOffset(p);
+            if (pts && packetUnitStart(p) && off + 19 < 188 && (packetPid(p) == 0x100 ? !packetRandomAccess(p) : packetPid(p) == 0x101)) {
+                p[off + 7] &= 0x3F; // the stamps become stuffing
+                std::memset(p + off + 9, 0xFF, p[off + 8]);
+            }
+            return true;
+        });
+    };
+    const Demuxed source = test::demux(test::makeStream(o));
+    for (int kind = 1; kind < 4; ++kind) {
+        PART(kind == 1 ? "few PCRs" : kind == 2 ? "few PTS" : "few PCRs and PTS");
+        const Bytes s = few(kind & 1, kind & 2);
+        const test::Verdict v = test::checkStandard(s);
+        CHECK(!(kind & 1) == !v.has("100 ms") && !(kind & 2) == !v.has("PTS"));
+        FileIndexPtr f = scan("few" + std::to_string(kind) + ".ts", s);
+        conforms(render(single({clipOf(f)})));
+        conforms(render(single({clipOf(f, 2.5, 4.5, true), clipOf(f, 7, 9)})));
+        for (const FileSourceOptions &options : {keeping(RateMode::Source), keeping(RateMode::Source, 0, 2), keeping(RateMode::Constant, 2'500'000), keeping(RateMode::Variable)}) {
+            const Bytes out = play({f}, options);
+            conforms(out);
+            const Demuxed d = test::demux(out);
+            checkClean(d);
+            CHECK(options.loops > 1 || sameElements(source, d));
+            if (options.rate == RateMode::Source) // still at the rate of the file
+                checkPcrs(d, 0x100, 2e6, 0.101);
+        }
+        // Without room for more packets the constant rate cannot stay
+        Bytes tight;
+        for (std::size_t i = 0; i < s.size(); i += 188)
+            if (packetPid(s.data() + i) != kNullPid)
+                tight.insert(tight.end(), s.begin() + static_cast<std::ptrdiff_t>(i), s.begin() + static_cast<std::ptrdiff_t>(i) + 188);
+        f = scan("tight.ts", tight);
+        const Bytes out = play({f});
+        test::Rules rules;
+        rules.buffers = false; // the rate of this file is anything
+        conforms(out, rules);
+        CHECK(sameElements(source, test::demux(out)));
+    }
+    PART("each clip begins with a PTS");
+    const Bytes unmarked = test::makeStream(o, [](std::uint64_t, std::uint8_t *p) { // it is missing just where decoding starts
+        const int off = packetPayloadOffset(p);
+        if (packetPid(p) == 0x100 && packetUnitStart(p) && packetRandomAccess(p) && off + 19 < 188) {
+            p[off + 7] &= 0x3F;
+            std::memset(p + off + 9, 0xFF, p[off + 8]);
+        }
+        return true;
+    });
+    FileIndexPtr k = scan("keys.ts", unmarked);
+    CHECK(k->programs[0].streams[0].stamps.inserted <= 1);
+    const Bytes joined = render(single({clipOf(k, 3, 5), clipOf(k, 8, 10)}));
+    conforms(joined);
+    const Demuxed e = test::demux(joined);
+    CHECK(e.pes.at(0x100).size() == 100 && e.pes.at(0x100)[0].pts >= 0 && e.pes.at(0x100)[50].pts >= 0);
+    PART("as it is, if that is wanted");
+    RecoveryOptions never;
+    never.insert = InsertStamps::Never;
+    FileIndexPtr f = scan("never.ts", few(false, true), never);
+    CHECK(test::checkStandard(play({f})).has("PTS") && test::checkStandard(render(single({clipOf(f)}))).has("PTS"));
+}
+
+// Pictures in several PES packets, of which only the first has stamps
+static void testParts()
+{
+    StreamOptions o;
+    o.frames = 250;
+    const Bytes whole = test::makeStream(o);
+    o.pesPerPicture = 5;
+    const Bytes s = test::makeStream(o);
+    auto elements = [](const Demuxed &d) {
+        Bytes all;
+        for (const test::Pes &p : d.pes.at(0x100))
+            all.insert(all.end(), p.data.begin(), p.data.end());
+        return all;
+    };
+    auto stamps = [](const Demuxed &d) {
+        std::vector<std::pair<std::int64_t, std::int64_t>> all;
+        for (const test::Pes &p : d.pes.at(0x100))
+            if (p.pts >= 0)
+                all.push_back({p.pts, p.dts});
+        return all;
+    };
+    const Demuxed source = test::demux(s);
+    PART("they are one picture");
+    conforms(s);
+    CHECK(source.pes.at(0x100).size() == 1250 && elements(source) == elements(test::demux(whole)));
+    FileIndexPtr f = scan("parts.ts", s);
+    const StreamInfo &v = f->programs[0].streams[0];
+    CHECK(v.units.size() == 250 && v.stamps.missing == 0 && v.stamps.repaired == 0 && std::abs(toSeconds(f->programs[0].duration) - 10) < 0.05);
+    TsReader reader;
+    std::string error;
+    Bytes pes;
+    CHECK(reader.open(f->path, error) && readPes(reader, v, v.units[25], pes) && pes.size() == v.units[25].headerSize + 22000u);
+    PART("and stay together");
+    for (const Bytes &out : {render(single({clipOf(f)})), play({f}), play({f}, keeping(RateMode::Constant, 2'500'000)), play({f}, keeping(RateMode::Variable))}) {
+        conforms(out);
+        const Demuxed d = test::demux(out);
+        checkClean(d);
+        CHECK(elements(d) == elements(source) && stamps(d).size() == 250);
+        for (std::size_t i = 1; i < stamps(d).size(); i += 50)
+            CHECK(std::abs(wrapDiff(stamps(d)[i].second, stamps(d)[0].second, kPtsWrap) - 3600 * static_cast<std::int64_t>(i)) <= 1);
+    }
+    Demuxed d = test::demux(render(single({clipOf(f, 2, 4), clipOf(f, 6, 8)})));
+    checkClean(d);
+    CHECK(d.pes[0x100].size() == 500 && stamps(d).size() == 100);
+}
+
+// A stream that needs less than its clock does
+static void testSlow()
+{
+    PART("very low rates come to an end");
+    StreamOptions o;
+    o.frames = 100;
+    o.audioPid = 0;
+    const Bytes all = test::makeStream(o);
+    // Only what begins a picture: 25 packets a second
+    Bytes s;
+    for (std::size_t i = 0; i < all.size(); i += 188)
+        if (const auto *p = all.data() + i; packetPid(p) != kNullPid && (packetPid(p) != 0x100 || packetUnitStart(p) || packetHasPcr(p)))
+            s.insert(s.end(), p, p + 188);
+    int cc = 15;
+    for (std::size_t i = 0; i < s.size(); i += 188)
+        if (auto *p = s.data() + i; packetPid(p) == 0x100) {
+            cc = (cc + packetHasPayload(p)) & 15;
+            setPacketCc(p, cc);
+        }
+    FileIndexPtr f = scan("slow.ts", s);
+    auto limited = [](PacketSource &source) { // must not go on forever
+        std::uint64_t n = 0;
+        TimedPacket p;
+        Bytes out;
+        while (n++ < 200'000 && source.next(p))
+            out.insert(out.end(), p.data.begin(), p.data.end());
+        CHECK(n < 200'000 && source.error().empty());
+        return out;
+    };
+    test::Rules rules;
+    rules.buffers = false;
+    for (std::int64_t rate : {0, 90'000, 120'000, 300'000}) {
+        auto source = openFiles({f}, keeping(RateMode::Constant, rate));
+        if (!source->error().empty()) {
+            CHECK(rate && rate < 300'000 && source->error().find("too low") != std::string::npos);
+            continue;
+        }
+        const Bytes out = limited(*source);
+        conforms(out, rules);
+        EQUAL(test::demux(out).pes.at(0x100).size(), 100);
+    }
+    for (std::int64_t rate : {0, 20'000, 40'000, 60'000, 100'000}) {
+        Timeline t = single({clipOf(f)});
+        t.mux.bitrate = rate;
+        std::string error;
+        TimelinePlanPtr plan = planTimeline(t, false, error);
+        CHECK(plan || (rate && rate < 100'000 && error.find("too low") != std::string::npos));
+        if (plan)
+            EQUAL(test::demux(limited(*openTimeline(plan))).pes.at(0x100).size(), 100);
+    }
+}
+
+// Packets that are missing, and the stream says so; packets that are there twice
+static void testGaps()
+{
+    StreamOptions o;
+    o.frames = 250;
+    PART("a gap that is announced");
+    int state = 0;
+    const Bytes s = test::makeStream(o, [&](std::uint64_t n, std::uint8_t *p) {
+        if (packetPid(p) == 0x100 && packetHasPayload(p) && n > 5000 && state < 3) { // three packets are lost...
+            ++state;
+            makeNullPacket(p);
+        } else if (state == 3 && packetPid(p) == 0x100 && packetHasPayload(p) && packetHasPcr(p)) { // ...and later one with a PCR says so
+            setPacketDiscontinuity(p, true);
+            state = 4;
+        } else if (state == 3 && packetPid(p) == 0x100 && packetHasPayload(p)) {
+            makeNullPacket(p);
+        }
+        return true;
+    });
+    CHECK(state == 4);
+    test::Rules rules;
+    rules.buffers = false;
+    conforms(s, rules);
+    FileIndexPtr f = scan("gap.ts", s);
+    for (const FileSourceOptions &options : {keeping(RateMode::Source, 0, 2), keeping(RateMode::Constant, 2'500'000, 2), keeping(RateMode::Variable, 0, 2)})
+        conforms(play({f}, options), rules);
+    conforms(render(single({clipOf(f)})), rules);
+
+    PART("a clock that jumps goes on evenly");
+    StreamOptions later = o;
+    later.firstPcr = 77 * kSecond;
+    Bytes both = test::makeStream(o), more = test::makeStream(later);
+    bool first = true;
+    for (std::size_t i = 0; i < more.size() && first; i += 188)
+        if (packetHasPcr(more.data() + i)) {
+            setPacketDiscontinuity(more.data() + i, true);
+            first = false;
+        }
+    both.insert(both.end(), more.begin(), more.end());
+    f = scan("jumps.ts", both);
+    const Bytes out = play({f});
+    CHECK(test::checkStandard(out, rules).clockJumps == 0);
+    for (std::size_t i = 0; i < out.size(); i += 188)
+        if (packetDiscontinuity(out.data() + i)) {
+            CHECK(!"nothing to announce");
+            break;
+        }
+
+    PART("packets that are sent twice");
+    const Bytes plain = test::makeStream(o);
+    Bytes twice;
+    int starts = 0;
+    for (std::size_t i = 0; i < plain.size(); i += 188) {
+        const auto *p = plain.data() + i;
+        const bool again = (packetPid(p) == 0x100 || packetPid(p) == 0x101) && packetHasPayload(p) && !packetHasPcr(p) && (packetUnitStart(p) ? ++starts % 3 == 0 : i % 11 == 0);
+        for (int k = 0; k < (again ? 2 : 1); ++k)
+            twice.insert(twice.end(), p, p + 188);
+    }
+    rules.intervals = false;
+    f = scan("twice.ts", twice);
+    EQUAL(f->programs[0].streams[0].ccErrors, 0);
+    CHECK(test::checkStandard(twice, rules).has("repeated") == false);
+    FileSourceOptions options;
+    options.startPcr = 1000 * kSecond;
+    CHECK(test::checkStandard(play({f}, options), rules).has("repeated") == false);
+    CHECK(sameElements(test::demux(plain), test::demux(render(single({clipOf(f)})))));
+}
+
+// splice_countdown leads to the place that it means, or is not there
+static void testSplicePoint()
+{
+    StreamOptions o;
+    o.frames = 300;
+    o.splicePicture = 150;
+    const Bytes s = test::makeStream(o);
+    PART("in the source");
+    EQUAL(conforms(s).countdowns, 6);
+    FileIndexPtr f = scan("point.ts", s);
+    auto counts = [](const Bytes &out, int line) {
+        return conforms(out, {}, line).countdowns;
+    };
+    auto nextDts = [](const Bytes &out) { // each DTS_next_AU is the DTS of the picture at the splicing point
+        const Demuxed d = test::demux(out);
+        checkClean(d);
+        bool good = true;
+        for (const test::Pes &p : d.pes.at(0x100))
+            for (const test::Pes &q : d.pes.at(0x100))
+                if (p.nextDts >= 0 && q.numbers.at(0) == 150)
+                    good = good && std::abs(wrapDiff(p.nextDts, q.dts, kPtsWrap)) <= 1;
+        return good;
+    };
+    PART("kept where it is complete");
+    Timeline t = single({clipOf(f, 2, 9)});
+    t.mux.startPcr = 300 * kSecond;
+    Bytes out = render(t);
+    EQUAL(counts(out, __LINE__), 6);
+    CHECK(nextDts(out));
+    out = render(single({clipOf(f, 0, 6)})); // ends there
+    EQUAL(counts(out, __LINE__), 4);
+    out = render(single({clipOf(f, 0, 6), clipOf(f, 2, 4)}));
+    EQUAL(counts(out, __LINE__), 4);
+    out = render(single({clipOf(f, 6, 9)})); // begins there
+    EQUAL(counts(out, __LINE__), 2);
+    PART("dropped where the way to it is cut");
+    out = render(single({clipOf(f, 1, 5.92, true), clipOf(f, 8, 10)}));
+    EQUAL(counts(out, __LINE__), 0);
+    CHECK(nextDts(out));
+    PART("dropped where packets are added");
+    RecoveryOptions always;
+    always.insert = InsertStamps::Always;
+    int pictures = 0;
+    f = scan("point2.ts", test::makeStream(o, [&](std::uint64_t, std::uint8_t *p) {
+        const int off = packetPayloadOffset(p);
+        if (packetPid(p) == 0x100 && packetUnitStart(p) && ++pictures == 149) {
+            p[off + 7] &= 0x3F;
+            std::memset(p + off + 9, 0xFF, p[off + 8]);
+        }
+        return true;
+    }), always);
+    CHECK(f->programs[0].streams[0].stamps.inserted == 1);
+    // Before the picture that has been changed, and in it; what comes after the point stays
+    out = render(single({clipOf(f)}));
+    CHECK(nextDts(out) && counts(out, __LINE__) == 3);
+    out = play({f});
+    CHECK(nextDts(out) && counts(out, __LINE__) == 3);
+    out = play({f}, keeping(RateMode::Constant, 3'000'000, 2));
+    CHECK(counts(out, __LINE__) == 6);
+}
+
 int main(int argc, char **argv)
 {
     const std::map<std::string, void (*)()> groups{
         {"packets", testPackets}, {"reader", testReader}, {"formats", testFormats}, {"scan", testScan}, {"clocks", testClocks}, {"codecs", testCodecs}, {"layers", testLayers}, {"clock", testClock}, {"recovery", testRecovery}, {"cut", testCut},
-        {"join", testJoin}, {"merge", testMerge}, {"splice", testSplice}, {"passthrough", testPassThrough}, {"rate", testRate}, {"channels", testChannels}, {"vbr", testVbr}, {"control", testControl}};
+        {"join", testJoin}, {"merge", testMerge}, {"splice", testSplice}, {"passthrough", testPassThrough}, {"rate", testRate}, {"channels", testChannels}, {"vbr", testVbr}, {"control", testControl},
+        {"standard", testStandard}, {"tables", testTables}, {"encrypted", testEncrypted}, {"intervals", testIntervals}, {"parts", testParts}, {"slow", testSlow}, {"gaps", testGaps}, {"splicepoint", testSplicePoint}};
     int count = 0;
     for (const auto &g : groups) {
         if (argc > 1 && std::find_if(argv + 1, argv + argc, [&](const char *a) { return g.first == a; }) == argv + argc)

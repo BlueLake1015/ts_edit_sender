@@ -21,6 +21,7 @@ add_library(tscore STATIC
   src/PacketFormat.cpp
   src/PacketSource.cpp
   src/PesTools.h
+  src/ReceiverModel.h
   src/Psi.cpp
   src/Sender.cpp
   src/TimelinePlan.cpp

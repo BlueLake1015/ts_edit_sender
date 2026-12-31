@@ -12,7 +12,13 @@ namespace {
 constexpr double kTicks = static_cast<double>(kSecond);
 constexpr Ticks kMaxDelay = 500 * kMillisecond; // most that is added between clock and stamps
 constexpr Ticks kReserve = 50 * kMillisecond;   // between the arrival of a frame and its decoding, if the file has it
-constexpr double kPcrPackets = 26;              // a second and program, when they have to be added
+
+// PCRs a second and program, when they have to be added: they come with the last slot before the limit
+double pcrPackets(double bitrate)
+{
+    const double slot = kPacketBits / bitrate, limit = static_cast<double>(kPcrLimit) / kTicks;
+    return std::max(26.0, 1 / (slot * std::max(1.0, std::floor(limit / slot + 1e-9))));
+}
 
 // How long the last packet of a frame may wait before the frame is late
 struct Deadline
@@ -51,9 +57,11 @@ public:
                 sparse += !p.clockReport.averageInterval || p.clockReport.averageInterval > kPcrLimit - 2 * kMillisecond;
                 for (const StreamInfo &s : p.streams) {
                     ClockCursor clock(&p.clock);
-                    for (const PesUnit &u : s.units)
+                    for (const PesUnit &u : s.units) {
+                        m_added += (u.flags & PesUnit::InsertStamps) != 0;
                         if (u.dts != kNoTime) // what is late in the file cannot get better here
                             load.deadlines.push_back({u.lastPacket, std::max<Ticks>(u.dts - clock.at(u.lastPacket) - kReserve, 0)});
+                    }
                 }
             }
             std::sort(load.deadlines.begin(), load.deadlines.end(), [](const Deadline &a, const Deadline &b) { return a.packet < b.packet; });
@@ -63,6 +71,7 @@ public:
             m_time += static_cast<double>(load.clock->at(f->packets));
             m_loads.push_back(std::move(load));
         }
+        m_added = m_time > 0 ? m_added * kTicks / m_time : 0;
     }
 
     bool valid() const { return m_time > 0 && m_packets > 0; }
@@ -72,13 +81,13 @@ public:
     double delay(double bitrate) const
     {
         // Below the average more and more would be waiting
-        double rest = bitrate - kPcrPackets * m_sparse * kPacketBits;
+        double rest = bitrate - (pcrPackets(bitrate) * m_sparse + m_added) * kPacketBits;
         if (rest < payload() * (1 - 2e-6))
             return HUGE_VAL;
         Played p = play(kPacketBits * kTicks / rest);
         if (p.longest > 10.0 * kMillisecond && m_programs > m_sparse) {
             // Waiting packets move the PCRs apart, so that others have to be added
-            rest = bitrate - kPcrPackets * m_programs * kPacketBits;
+            rest = bitrate - (pcrPackets(bitrate) * m_programs + m_added) * kPacketBits;
             if (rest < payload())
                 return HUGE_VAL;
             p = play(kPacketBits * kTicks / rest);
@@ -88,7 +97,7 @@ public:
     }
 
     // A rate that does not have to be used up completely
-    double comfortable() const { return (payload() + kPcrPackets * m_programs * kPacketBits) * 1.02; }
+    double comfortable() const { return std::max((payload() + (26 * m_programs + m_added) * kPacketBits) * 1.02, payload() + 100'000 * m_programs); }
 
     // The lowest rate with at most this delay
     double lowest(double limit) const
@@ -135,6 +144,7 @@ private:
     bool m_repeats;
     std::vector<Load> m_loads;
     double m_programs = 0, m_sparse = 0, m_packets = 0, m_time = 0;
+    double m_added = 0; // packets a second for stamps that are missing in the files
 };
 
 } // namespace

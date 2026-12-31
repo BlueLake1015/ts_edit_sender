@@ -40,6 +40,10 @@ struct PesUnit
     std::uint8_t flags = 0;
     char type = '?';
     bool randomAccess() const { return (flags & RandomAccess) != 0; }
+    // Encrypted, as a whole or partly: its stamps cannot be read or changed. pts and dts are guessed
+    // from the time of arrival.
+    static constexpr char kSealed = '#';
+    bool sealed() const { return type == kSealed; }
 };
 
 struct StampReport
@@ -51,9 +55,18 @@ struct StampReport
     std::uint64_t late = 0;      // frames that arrive after they should be decoded
 };
 
+// Where in the file a stream is, and on which PID. Many streams go on for a moment after the PMT that
+// does not have them any more, so this is not exactly where the PMT has it.
+struct StreamPart
+{
+    std::uint64_t begin = 0; // packets of the file
+    std::uint64_t end = UINT64_MAX;
+    int pid = 0;
+};
+
 struct StreamInfo
 {
-    int pid = 0;
+    int pid = 0; // the first one
     int type = 0;
     Codec codec = Codec::Unknown;
     StreamKind kind = StreamKind::Data;
@@ -69,20 +82,36 @@ struct StreamInfo
     Ticks unitDuration = 0; // usual distance of two units
     Ticks frameDuration = 0; // of an audio frame
     StampReport stamps;
+    bool mayInsert = true;          // RecoveryOptions::insert is not Never
+    std::vector<StreamPart> parts;  // more than one if the PMT changes within the file
+    bool carries(int pid, std::uint64_t packet) const; // does this packet belong to the stream?
+    int pidAt(std::uint64_t packet) const;
     std::string description() const;
     Ticks durationOf(const PesUnit &u) const { return kind == StreamKind::Audio && frameDuration && u.order > 0 ? frameDuration * u.order : unitDuration; }
+};
+
+// A PMT with other content than the one before
+struct PmtChange
+{
+    std::uint64_t packet = 0; // valid from here
+    Pmt pmt;
+    std::vector<int> streams; // for each stream in 'pmt' its position in ProgramInfo::streams
 };
 
 struct ProgramInfo
 {
     int number = 0;
-    int pmtPid = 0;
-    int pcrPid = kNullPid;
+    int pmtPid = 0;               // the first one
+    std::vector<int> pmtPids;     // all, if the PAT moves the PMT
+    int pcrPid = kNullPid;        // the first one
+    std::vector<StreamPart> clocks; // where the PCR is on which PID
     int pmtVersion = 0;
     std::string name;
     std::string provider;
     std::vector<std::uint8_t> descriptors;
-    std::vector<StreamInfo> streams;
+    std::vector<StreamInfo> streams; // all that the PMT has somewhere in the file
+    std::vector<PmtChange> pmts;     // the first one counts from the start of the file
+    std::vector<StreamInfo> keys;    // PIDs with ECMs; 'type' is the CA system
     std::vector<PcrPoint> pcrs;
     ClockMap clock;
     ClockReport clockReport;
@@ -91,6 +120,8 @@ struct ProgramInfo
     Ticks duration = 0;   // from there to the end of the last picture
     const StreamInfo *referenceStream() const { return reference < 0 ? nullptr : &streams[static_cast<std::size_t>(reference)]; }
     const StreamInfo *stream(int pid) const;
+    int pcrPidAt(std::uint64_t packet) const;
+    bool encrypted() const; // some of it, somewhere in the file
 };
 
 struct PidInfo
@@ -114,7 +145,10 @@ struct FileIndex
     std::uint64_t brokenPackets = 0;  // had too many errors for that
     std::uint64_t errorPackets = 0; // with transport_error_indicator
     int transportStreamId = 1;
-    int patVersion = 0;
+    int patVersion = 0;             // of the first one
+    int lastPatVersion = 0;
+    std::vector<std::uint8_t> caDescriptors; // from the CAT
+    std::vector<StreamInfo> entitlements;    // PIDs with EMMs; 'type' is the CA system
     Ticks duration = 0;             // of the multiplex, by the clock of the first program
     double bitrate = 0;
     std::vector<ProgramInfo> programs;
@@ -157,6 +191,6 @@ std::ptrdiff_t keyUnitBefore(const ProgramInfo &program, Ticks position);
 std::ptrdiff_t keyUnitAfter(const ProgramInfo &program, Ticks position);
 
 // Bytes of one PES packet, with its header
-bool readPes(TsReader &reader, int pid, const PesUnit &unit, std::vector<std::uint8_t> &out);
+bool readPes(TsReader &reader, const StreamInfo &stream, const PesUnit &unit, std::vector<std::uint8_t> &out);
 
 } // namespace tse

@@ -176,6 +176,7 @@ std::optional<Pat> parsePat(const Section &s)
     Pat pat;
     pat.transportStreamId = (s[3] << 8) | s[4];
     pat.version = (s[5] >> 1) & 31;
+    pat.whole = s[7] == 0;
     for (std::size_t i = 8; i + 4 <= s.size() - 4; i += 4) {
         PatEntry e{(s[i] << 8) | s[i + 1], ((s[i + 2] & 0x1F) << 8) | s[i + 3]};
         if (e.program)
@@ -212,6 +213,13 @@ std::optional<Pmt> parsePmt(const Section &s)
         pmt.streams.push_back(std::move(e));
     }
     return pmt;
+}
+
+std::optional<std::vector<std::uint8_t>> parseCat(const Section &s)
+{
+    if (!validSection(s, 0x01))
+        return std::nullopt;
+    return std::vector<std::uint8_t>(s.begin() + 8, s.end() - 4);
 }
 
 std::vector<SdtService> parseSdt(const Section &s)
@@ -273,9 +281,19 @@ Section buildPmt(const Pmt &pmt)
     return s;
 }
 
-Section buildSdt(int transportStreamId, int version, const std::vector<SdtService> &services)
+Section buildCat(const std::vector<std::uint8_t> &descriptors)
+{
+    Section s = beginSection(0x01, 0xFFFF, 0, false);
+    s.insert(s.end(), descriptors.begin(), descriptors.end());
+    finish(s);
+    return s;
+}
+
+Section buildSdt(int transportStreamId, int version, const std::vector<SdtService> &services, int number, int last)
 {
     Section s = beginSection(0x42, transportStreamId, version, true);
+    s[6] = static_cast<std::uint8_t>(number);
+    s[7] = static_cast<std::uint8_t>(last);
     put16(s, 1); // original network
     s.push_back(0xFF);
     for (const SdtService &service : services) {
@@ -285,7 +303,7 @@ Section buildSdt(int transportStreamId, int version, const std::vector<SdtServic
         put16(s, service.id);
         s.push_back(0xFC);
         std::size_t descriptor = 3 + (provider.empty() ? 0 : provider.size() + 1) + (name.empty() ? 0 : name.size() + 1);
-        put16(s, 0x8000 | static_cast<int>(descriptor + 2)); // running
+        put16(s, (service.encrypted ? 0x9000 : 0x8000) | static_cast<int>(descriptor + 2)); // running
         s.push_back(0x48);
         s.push_back(static_cast<std::uint8_t>(descriptor));
         s.push_back(static_cast<std::uint8_t>(service.type));
@@ -299,6 +317,29 @@ Section buildSdt(int transportStreamId, int version, const std::vector<SdtServic
     }
     finish(s);
     return s;
+}
+
+std::vector<CaEntry> caEntries(const std::vector<std::uint8_t> &descriptors)
+{
+    std::vector<CaEntry> entries;
+    forEachDescriptor(descriptors, [&](int tag, const std::uint8_t *p, std::size_t n) {
+        if (tag == 0x09 && n >= 4)
+            entries.push_back({(p[0] << 8) | p[1], ((p[2] & 0x1F) << 8) | p[3]});
+    });
+    return entries;
+}
+
+void moveCaPids(std::vector<std::uint8_t> &d, const std::map<int, int> &pids)
+{
+    for (std::size_t i = 0; i + 2 <= d.size() && i + 2 + d[i + 1] <= d.size(); i += 2 + std::size_t{d[i + 1]}) {
+        if (d[i] != 0x09 || d[i + 1] < 4)
+            continue;
+        const auto to = pids.find(((d[i + 4] & 0x1F) << 8) | d[i + 5]);
+        if (to == pids.end())
+            continue;
+        d[i + 4] = static_cast<std::uint8_t>((d[i + 4] & 0xE0) | (to->second >> 8));
+        d[i + 5] = static_cast<std::uint8_t>(to->second);
+    }
 }
 
 void updateSectionCrc(Section &s)

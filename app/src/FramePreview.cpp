@@ -170,7 +170,7 @@ QImage FramePreview::decode(const Request &r)
             --first;
     }
     std::vector<std::uint8_t> pes;
-    if (tse::readPes(reader, s->pid, s->units[first], pes)) {
+    if (tse::readPes(reader, *s, s->units[first], pes)) {
         const std::size_t header = std::min<std::size_t>(s->units[first].headerSize, pes.size());
         const std::vector<std::uint8_t> setup = tse::decoderSetup(s->codec, pes.data() + header, pes.size() - header);
         if (!setup.empty()) {
@@ -203,7 +203,7 @@ QImage FramePreview::decode(const Request &r)
         // What is not needed for the wanted picture is skipped where that is known
         if (u.type == 'B' && i != r.unit && s->codec == tse::Codec::Mpeg2Video)
             continue;
-        if (!tse::readPes(reader, s->pid, u, pes) || pes.size() <= u.headerSize)
+        if (!tse::readPes(reader, *s, u, pes) || pes.size() <= u.headerSize)
             continue;
         const std::vector<std::uint8_t> data = tse::decoderData(s->codec, pes.data() + u.headerSize, pes.size() - u.headerSize);
         if (av_new_packet(packet.get(), static_cast<int>(data.size())) < 0)

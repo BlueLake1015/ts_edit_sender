@@ -18,7 +18,8 @@ enum class Codec {
     // Parts of a video that is in another stream: more views, layers or tiles
     Mpeg2View, H264Svc, H264Mvc, H264Mvcd, H264View, HevcTemporal, HevcLayer, HevcTiles, VvcTemporal, Lcevc, AuxVideo,
     MpegAudio, AacAdts, AacLatm, Mpeg4Audio, MpegH, Ac3, Eac3, Ac4, TrueHd, Dts, Lpcm, Opus, AvsAudio, Smpte302,
-    DvbSubtitle, Teletext, PgsSubtitle, Scte35, Id3, Klv, PrivateSections, PrivateData
+    DvbSubtitle, Teletext, TimedText, PgsSubtitle, Scte35, Id3, Klv, Temi, Mpeg4Sl, Ipmp, Auxiliary, PrivateSections, PrivateData,
+    Ecm, Emm // keys of encrypted programs; they are not in the list of streams
 };
 
 const char *codecName(Codec codec);
@@ -38,6 +39,7 @@ struct VideoFormat
     bool interlaced = false;
     std::string profile;
     std::string level;
+    bool highTier = false; // H.265
     double fps() const { return fpsNum ? static_cast<double>(fpsNum) / fpsDen : 0; }
 };
 
@@ -55,6 +57,7 @@ struct PictureInfo
     bool hasOrder = false;
     std::int64_t order = 0; // display order, only comparable within a sequence
     bool newSequence = false; // display order starts again here
+    bool continues = false;     // the data begins within a picture
     bool leadDecodable = false; // even if shown before its key frame, it does not need the group before
 };
 

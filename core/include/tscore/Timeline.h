@@ -58,7 +58,7 @@ struct StreamPlan
 {
     const StreamInfo *stream = nullptr;
     int outPid = 0;
-    bool byPosition = false;    // sections and scrambled streams: from packet begin to end
+    bool byPosition = false;    // sections and encrypted streams: all packets from the first to the last
     std::uint64_t firstPacket = 0;
     std::uint64_t lastPacket = 0;
     std::size_t begin = 0;      // units
@@ -72,12 +72,23 @@ struct StreamPlan
         Ticks pts = 0;
     };
     std::vector<Rebuilt> rebuilt; // audio at the ends of the clip
+    std::int64_t buffer = 0;      // bytes of it that may wait in the receiver; 0: not known
+    Ticks late = 0;               // how much the latest frame comes too late in the file
+    std::vector<Ticks> lead;      // of each unit: so long before its DTS it has to be sent at the latest. Empty: at once
     std::vector<Ticks> decoding;  // new DTS of the first units, when pictures between them are left out
     Ticks dts(std::size_t unit) const { return unit >= begin && unit - begin < decoding.size() ? decoding[unit - begin] : stream->units[unit].dts; }
     bool keeps(std::size_t unit) const
     {
         return unit >= begin && unit < end && (notBefore == kNoTime || stream->units[unit].pts >= notBefore);
     }
+};
+
+// The PMT from one packet of the file on
+struct PmtStep
+{
+    std::uint64_t packet = 0;
+    Pmt pmt; // without version
+    std::vector<const StreamInfo *> streams; // for each stream in 'pmt'
 };
 
 struct ClipPlan
@@ -90,7 +101,8 @@ struct ClipPlan
     Ticks end = 0;              // of the last picture
     Ticks firstRelease = 0;     // arrival of the first packet
     std::vector<StreamPlan> streams;
-    Pmt pmt;                    // without version
+    std::vector<PmtStep> pmts;  // the first one from the start of the clip
+    bool encrypted = false;     // its stamps have to stay as they are
     Ticks duration() const { return end - start; }
 };
 
@@ -103,6 +115,8 @@ struct TrackPlan
     std::string name;
     std::string provider;
     Ticks duration = 0;
+    bool encrypted = false;
+    std::int64_t clockOffset = 0; // of its PCR from MuxSettings::startPcr, when its stamps have to stay
 };
 
 struct TimelinePlan
@@ -113,6 +127,7 @@ struct TimelinePlan
     Ticks lead = 0;             // from the first packet to the time stamp of the first picture
     Ticks delay = 0;            // added to it so that no picture is late
     Ticks duration = 0;         // of the longest track
+    std::vector<std::uint8_t> caDescriptors; // for the CAT; empty: there is none
     std::vector<std::string> warnings;
 };
 using TimelinePlanPtr = std::shared_ptr<const TimelinePlan>;

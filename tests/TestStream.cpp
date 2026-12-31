@@ -211,6 +211,7 @@ struct Item
     std::size_t sent = 0;
     bool random = false;
     std::int64_t nextDts = -1;
+    std::int64_t spliceDts = -1; // with splice_countdown
 };
 
 } // namespace
@@ -263,9 +264,21 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
         item.data = pes(0xE0, o.firstPcr + pts, o.firstPcr + dts, picture(p, o.firstNumber + p.display, 2 * (p.display - sequence), frameNum), o.moreClocks);
         if (o.moreClocks && item.random)
             item.nextDts = o.firstPcr + dts + kFrame;
+        if (const int distance = static_cast<int>(i) - o.splicePicture; o.splicePicture >= 0 && distance >= -4 && distance < 2)
+            item.spliceDts = o.firstPcr + delay + o.splicePicture * kFrame;
         if (p.type != 'B')
             ++frameNum;
-        items.push_back(std::move(item));
+        const std::size_t part = item.data.size() / static_cast<std::size_t>(o.pesPerPicture) + 1;
+        Bytes all = item.data;
+        item.data.resize(std::min(part, all.size()));
+        items.push_back(item);
+        for (std::size_t from = part; from < all.size(); from += part) {
+            item.random = false;
+            item.nextDts = item.spliceDts = -1;
+            item.data = {0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0};
+            item.data.insert(item.data.end(), all.begin() + static_cast<std::ptrdiff_t>(from), all.begin() + static_cast<std::ptrdiff_t>(std::min(from + part, all.size())));
+            items.push_back(item);
+        }
     }
     if (o.audioPid) {
         const int count = static_cast<int>(static_cast<std::int64_t>(o.frames) * kFrame / kAudioFrame);
@@ -282,7 +295,7 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
             Item item;
             item.pid = o.audioPid;
             const std::int64_t pts = delay + (o.reorder ? kFrame : 0) + k * kAudioFrame;
-            item.release = pts - delay / 4;
+            item.release = pts - std::min<std::int64_t>(delay / 4, 3'240'000); // more than 120 ms do not fit into the buffer
             item.deadline = pts;
             item.data = pes(0xC0, o.firstPcr + pts, o.firstPcr + pts, data);
             items.push_back(std::move(item));
@@ -321,6 +334,8 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
     bool spliceSent = !o.splice;
     std::deque<std::pair<int, const Bytes *>> tables;
     std::uint64_t number = 0;
+    std::int64_t videoPackets = 0, splice0 = 0;
+    std::vector<std::pair<std::size_t, std::int64_t>> counts; // where they are, and the number of the packet
     for (std::uint64_t slot = 0; left; ++slot) {
         const auto now = static_cast<std::int64_t>(static_cast<double>(slot) * 188 * 8 * 27e6 / o.bitrate);
         std::uint8_t p[188];
@@ -369,7 +384,9 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
                 const bool start = best && best->sent == 0;
                 const bool splicing = start && best->nextDts >= 0;
                 const std::size_t before = pcr ? 8 : start && best->random ? 2 : 0;
-                std::size_t fields = before + (splicing ? 12 : 0);
+                const bool counting = start && best->spliceDts >= 0;
+                const std::size_t head_ = counting && !before ? 2 : before;
+                std::size_t fields = head_ + (splicing ? 12 : 0) + (counting ? 8 : 0);
                 const std::size_t n = best ? std::min(best->data.size() - best->sent, 184 - fields) : 0;
                 const std::size_t adaptation = 184 - n;
                 head(best ? best->pid : o.videoPid, start, (adaptation ? 2 : 0) | (n ? 1 : 0));
@@ -382,6 +399,13 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
                         putStamp(e, 3, best->nextDts);
                         std::copy(e.begin(), e.end(), p + 4 + before);
                     }
+                    if (counting) { // splice_countdown, and an extension with only DTS_next_AU
+                        Bytes e{0, 6, 0x3F};
+                        putStamp(e, 0, best->spliceDts);
+                        std::copy(e.begin(), e.end(), p + 4 + head_);
+                        p[5] = static_cast<std::uint8_t>(p[5] | 5);
+                        counts.push_back({out.size() + 4 + head_, videoPackets});
+                    }
                     if (pcr) {
                         const std::int64_t v = (o.firstPcr + now) % (300LL << 33);
                         const std::int64_t base = v / 300;
@@ -393,6 +417,11 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
                         p[10] = static_cast<std::uint8_t>(((base & 1) << 7) | 0x7E | (ext >> 8));
                         p[11] = static_cast<std::uint8_t>(ext);
                     }
+                }
+                if (n && best->pid == o.videoPid) {
+                    if (start && best->spliceDts >= 0 && o.firstPcr + best->deadline == best->spliceDts)
+                        splice0 = videoPackets;
+                    ++videoPackets;
                 }
                 if (n) {
                     std::copy_n(best->data.begin() + static_cast<std::ptrdiff_t>(best->sent), n, p + 188 - n);
@@ -408,6 +437,8 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
             out.insert(out.end(), p, p + 188);
         ++number;
     }
+    for (const auto &[at, n] : counts)
+        out[at] = static_cast<std::uint8_t>(splice0 - 1 - n);
     return out;
 }
 
@@ -434,13 +465,14 @@ Bytes load(const std::string &path)
     return data;
 }
 
-Demuxed demux(const Bytes &s)
+Demuxed demux(const Bytes &s, bool torn)
 {
     Demuxed r;
     std::map<int, int> last;
     std::map<int, Bytes> open;
     std::map<int, std::uint64_t> openAt;
     std::map<int, std::pair<std::int64_t, bool>> openSplice;
+    std::map<int, bool> openCount;
     auto close = [&](int pid) {
         auto it = open.find(pid);
         if (it == open.end())
@@ -478,6 +510,7 @@ Demuxed demux(const Bytes &s)
             p.numbers = findMarks(p.data);
             p.nextDts = openSplice[pid].first;
             p.timeWindow = openSplice[pid].second;
+            p.countdown = openCount[pid];
             for (std::size_t i = 0; i + 6 < p.data.size() && p.type == '?' && d[3] >= 0xE0; ++i)
                 if (!p.data[i] && !p.data[i + 1] && p.data[i + 2] == 1 && ((p.data[i + 3] & 31) == 5 || (p.data[i + 3] & 31) == 1))
                     p.type = (p.data[i + 3] & 31) == 5 ? 'I' : p.data[i + 3] == 1 ? 'B' : 'P';
@@ -522,7 +555,15 @@ Demuxed demux(const Bytes &s)
                 open[pid].assign(p + off, p + 188);
                 openAt[pid] = r.packets;
                 openSplice[pid] = {-1, false};
-                if ((p[3] & 0x20) && p[4] > 0 && (p[5] & 1)) {
+                openCount[pid] = (p[3] & 0x20) && p[4] > 0 && (p[5] & 4);
+                if ((p[3] & 0x20) && p[4] > 0 && (p[5] & 5) == 5) {
+                    const std::uint8_t *e = p + 7 + (p[5] & 0x10 ? 6 : 0);
+                    if (e[0] != 6 || e[1] != 0x3F)
+                        r.problem = "The adaptation field is damaged";
+                    openSplice[pid].first = (static_cast<std::int64_t>((e[2] >> 1) & 7) << 30) | (e[3] << 22) | ((e[4] >> 1) << 15) | (e[5] << 7) | (e[6] >> 1);
+                } else if ((p[3] & 0x20) && p[4] > 0 && (p[5] & 1) && p[6 + (p[5] & 0x10 ? 6 : 0)] == 1) {
+                    // DTS_next_AU has been taken out of it
+                } else if ((p[3] & 0x20) && p[4] > 0 && (p[5] & 1)) {
                     const std::uint8_t *e = p + 6 + (p[5] & 0x10 ? 6 : 0);
                     if (e[0] != 11 || (e[1] & 0xE0) != 0xE0 || (e[7] >> 4) != 3 || e[4] != 0xC0)
                         r.problem = "The adaptation field is damaged";
@@ -546,9 +587,96 @@ Demuxed demux(const Bytes &s)
             open[pid].insert(open[pid].end(), p + off, p + 188);
         }
     }
+    const std::string problem = r.problem;
     while (!open.empty())
         close(open.begin()->first);
+    if (torn) // the last PES packets do not have to be complete
+        r.problem = problem;
     return r;
+}
+
+void Rewriter::section(int pid, const Bytes &section)
+{
+    Bytes data{0};
+    append(data, section);
+    for (std::size_t at = 0; at < data.size(); at += 184) {
+        Bytes p{0x47, static_cast<std::uint8_t>((at ? 0 : 0x40) | (pid >> 8)), lo(pid), 0x10};
+        p.insert(p.end(), data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(std::min(at + 184, data.size())));
+        p.resize(188, 0xFF);
+        m_tables.push_back(p);
+    }
+}
+
+void Rewriter::packet(const Bytes &packet) { m_others.push_back(packet); }
+
+Bytes Rewriter::run(const Bytes &stream, const Change &change)
+{
+    Rewriter r;
+    Bytes out;
+    out.reserve(stream.size());
+    std::map<int, int> cc;
+    std::int64_t table = -2;
+    for (std::size_t at = 0; at + 188 <= stream.size(); at += 188) {
+        Bytes p(stream.begin() + static_cast<std::ptrdiff_t>(at), stream.begin() + static_cast<std::ptrdiff_t>(at) + 188);
+        const auto number = static_cast<std::int64_t>(at / 188);
+        const bool own = !(p[1] == 0x1F && p[2] == 0xFF) && change(static_cast<std::uint64_t>(number), p.data(), r);
+        if (!own) {
+            // A receiver takes in tables at 1 Mbit/s, which is every other packet of 2 Mbit/s
+            if (!r.m_tables.empty() && number >= table + 2) {
+                p = r.m_tables.front();
+                r.m_tables.erase(r.m_tables.begin());
+                table = number;
+            } else if (r.m_tables.empty() && !r.m_others.empty()) {
+                p = r.m_others.front();
+                r.m_others.erase(r.m_others.begin());
+            } else {
+                p.assign(188, 0xFF);
+                p[0] = 0x47;
+                p[1] = 0x1F;
+                p[3] = 0x10;
+            }
+        }
+        const int pid = ((p[1] & 31) << 8) | p[2];
+        if (pid != 0x1FFF) {
+            int &c = cc.emplace(pid, 15).first->second;
+            if (p[3] & 0x10)
+                c = (c + 1) & 15;
+            p[3] = static_cast<std::uint8_t>((p[3] & 0xF0) | c);
+        }
+        append(out, p);
+    }
+    return out;
+}
+
+Bytes withCrc(Bytes s)
+{
+    s[1] = static_cast<std::uint8_t>(s[1] & 0xF0);
+    return section(std::move(s));
+}
+
+Bytes smallPes(int pid, int streamId, const Bytes &data, std::int64_t pts)
+{
+    Bytes d{0, 0, 1, static_cast<std::uint8_t>(streamId), 0, 0, 0x80, static_cast<std::uint8_t>(pts < 0 ? 0 : 0x80), static_cast<std::uint8_t>(pts < 0 ? 0 : 5)};
+    if (pts >= 0)
+        putStamp(d, 2, pts * 300);
+    append(d, data);
+    d[5] = static_cast<std::uint8_t>(d.size() - 6);
+    Bytes p{0x47, static_cast<std::uint8_t>(0x40 | (pid >> 8)), lo(pid), 0x30, static_cast<std::uint8_t>(183 - d.size()), 0};
+    p.resize(188 - d.size(), 0xFF);
+    append(p, d);
+    return p;
+}
+
+void crypt(Bytes &stream, int pid)
+{
+    for (std::size_t at = 0; at + 188 <= stream.size(); at += 188) {
+        std::uint8_t *p = stream.data() + at;
+        if ((((p[1] & 31) << 8) | p[2]) != pid || !(p[3] & 0x10))
+            continue;
+        for (std::size_t i = p[3] & 0x20 ? 5u + p[4] : 4u; i < 188; ++i)
+            p[i] = static_cast<std::uint8_t>(p[i] ^ 0x5C);
+        p[3] ^= 0x80;
+    }
 }
 
 std::string scratch(const std::string &name)

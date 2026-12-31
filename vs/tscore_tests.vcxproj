@@ -37,9 +37,11 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="..\tests\Standard.h" />
     <ClInclude Include="..\tests\TestStream.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\tests\Standard.cpp" />
     <ClCompile Include="..\tests\TestStream.cpp" />
     <ClCompile Include="..\tests\tests.cpp" />
   </ItemGroup>

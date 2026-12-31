@@ -31,6 +31,8 @@ struct StreamOptions
     int psiVersion = 0;
     bool splice = false;            // SCTE-35 on PID 0x120, pts_time = PTS of picture 100
     bool moreClocks = false;        // video with ESCR, TREF (the DTS) and, at key frames, DTS_next_AU
+    int pesPerPicture = 1;          // only the first one has stamps
+    int splicePicture = -1;         // splice_countdown and DTS_next_AU lead to this picture, a key frame
     int firstNumber = 0;            // of the pictures and audio frames, to tell streams apart
 };
 
@@ -50,6 +52,7 @@ struct Pes
     std::int64_t pts = -1, dts = -1;
     std::int64_t escr = -1, tref = -1, nextDts = -1; // the first in 27 MHz
     bool timeWindow = false;
+    bool countdown = false;   // splice_countdown in its first packet
     Bytes data; // elementary stream
     std::vector<int> numbers; // of the pictures or audio frames in it
     char type = '?';
@@ -64,7 +67,28 @@ struct Demuxed
     std::map<int, std::vector<Bytes>> sections; // each version once
     std::string problem; // first violation of the syntax
 };
-Demuxed demux(const Bytes &stream);
+Demuxed demux(const Bytes &stream, bool torn = false); // torn: it ends anywhere, for instance because nobody listened any more
+
+// Goes through a stream of constant rate and puts other packets into it. They wait for null packets
+// to replace, so that everything else stays in its place; the counters are written anew.
+class Rewriter
+{
+public:
+    // Gets each packet that is not a null packet; may change it, or return false to replace it by the
+    // ones that it has added
+    using Change = std::function<bool(std::uint64_t number, std::uint8_t *packet, Rewriter &)>;
+    static Bytes run(const Bytes &stream, const Change &change);
+    void section(int pid, const Bytes &section); // with its CRC
+    void packet(const Bytes &packet); // comes after all sections
+
+private:
+    std::vector<Bytes> m_tables, m_others;
+};
+Bytes withCrc(Bytes section); // fills in length and CRC of a section
+// A PES packet in one transport packet, with stuffing
+Bytes smallPes(int pid, int streamId, const Bytes &data, std::int64_t pts = -1);
+// Encrypts the packets of a PID, or decrypts them again
+void crypt(Bytes &stream, int pid);
 
 std::string scratch(const std::string &name); // path of a temporary file of this process
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 
 namespace tse {
 
@@ -28,6 +29,34 @@ const StreamInfo *ProgramInfo::stream(int pid) const
         if (s.pid == pid)
             return &s;
     return nullptr;
+}
+
+int ProgramInfo::pcrPidAt(std::uint64_t packet) const
+{
+    for (const StreamPart &p : clocks)
+        if (packet < p.end)
+            return p.pid;
+    return clocks.empty() ? pcrPid : clocks.back().pid;
+}
+
+bool ProgramInfo::encrypted() const
+{
+    return std::any_of(streams.begin(), streams.end(), [](const StreamInfo &s) { return s.scrambled > 0; });
+}
+
+bool StreamInfo::carries(int wanted, std::uint64_t packet) const
+{
+    if (parts.empty())
+        return wanted == pid;
+    return std::any_of(parts.begin(), parts.end(), [&](const StreamPart &p) { return p.pid == wanted && packet >= p.begin && packet < p.end; });
+}
+
+int StreamInfo::pidAt(std::uint64_t packet) const
+{
+    for (const StreamPart &p : parts)
+        if (packet < p.end)
+            return p.pid;
+    return parts.empty() ? pid : parts.back().pid;
 }
 
 std::string StreamInfo::description() const
@@ -68,10 +97,14 @@ struct EsState
 {
     int program = 0;
     int stream = 0;
+    bool sections = false;
+    bool leaving = false;    // the PMT does not have it any more...
+    std::int64_t since = -1; // ...from this PCR on
     VideoParser parser;
     bool open = false;
     bool parsed = false;
     bool header = false;
+    bool begins = false; // a picture begins in the PES packet
     std::size_t nextTry = 0;
     std::vector<std::uint8_t> data; // start of the PES packet; all of it for audio
 };
@@ -83,9 +116,11 @@ struct PidState
     std::uint64_t packets = 0;
     std::uint64_t ccErrors = 0;
     std::uint64_t scrambled = 0;
-    std::vector<EsState> streams;
+    std::vector<EsState *> streams;  // that are here at the moment
+    std::vector<EsState *> arriving; // begin with the next PES packet or section, as the PMT says
     std::vector<int> pcrOf; // programs
-    int pmt = -1;           // program whose PMT is on this PID, -2: PAT, -3: SDT
+    std::vector<int> pcrArriving;
+    int pmt = -1;           // 0: a PMT is on this PID, -2: PAT, -3: SDT, -4: CAT
 };
 
 class Scanner
@@ -94,6 +129,7 @@ public:
     Scanner(FileIndex &index, TsReader &reader) : m_index(index), m_reader(reader), m_pids(8192)
     {
         m_pids[0].pmt = -2;
+        m_pids[1].pmt = -4;
         m_pids[0x11].pmt = -3;
     }
 
@@ -102,7 +138,7 @@ public:
     {
         std::uint64_t n = 0;
         while (const std::uint8_t *p = m_reader.next()) {
-            tables(p);
+            tables(p, 0);
             const bool all = !m_index.programs.empty()
                 && std::all_of(m_index.programs.begin(), m_index.programs.end(), [](const ProgramInfo &i) { return !i.streams.empty(); });
             if (all || ++n > 400'000)
@@ -110,6 +146,7 @@ public:
         }
         for (auto &a : m_assemblers)
             a.second.reset();
+        m_searching = false;
     }
 
     bool run(const Progress &progress, const std::atomic<bool> *cancel)
@@ -124,16 +161,18 @@ public:
                     progress(static_cast<double>(m_reader.bytesRead()) / static_cast<double>(m_reader.size()));
             }
         }
+        for (EsState &es : m_states)
+            finishUnit(es);
         for (PidState &pid : m_pids)
-            for (EsState &es : pid.streams)
-                finishUnit(es);
+            for (EsState *es : pid.arriving) // announced, but there is nothing of it
+                stream(*es).parts.back().begin = n;
         m_index.packets = n;
         summary();
         return true;
     }
 
 private:
-    void tables(const std::uint8_t *p)
+    void tables(const std::uint8_t *p, std::uint64_t n)
     {
         const int pid = packetPid(p);
         const int table = m_pids[static_cast<std::size_t>(pid)].pmt;
@@ -142,7 +181,7 @@ private:
         m_assemblers[pid].push(p, [&](const Section &s) {
             if (table == -2) {
                 if (auto pat = parsePat(s))
-                    takePat(*pat);
+                    takePat(*pat, n);
             } else if (table == -3) {
                 for (const SdtService &service : parseSdt(s))
                     for (ProgramInfo &program : m_index.programs)
@@ -150,76 +189,261 @@ private:
                             program.name = service.name;
                             program.provider = service.provider;
                         }
+            } else if (table == -4) {
+                if (auto cat = parseCat(s))
+                    takeCat(*cat);
             } else if (auto pmt = parsePmt(s)) {
-                takePmt(pid, *pmt);
+                takePmt(pid, *pmt, n);
             }
         });
     }
 
-    void takePat(const Pat &pat)
+    void takePat(const Pat &pat, std::uint64_t n)
     {
-        if (m_index.programs.empty()) {
+        std::vector<ProgramInfo> &programs = m_index.programs;
+        if (programs.empty()) {
             m_index.transportStreamId = pat.transportStreamId;
             m_index.patVersion = pat.version;
+        } else if (m_searching && pat.whole) {
+            return; // changes have their time later
         }
+        m_index.lastPatVersion = pat.version;
+        auto listed = [&](const ProgramInfo &p) {
+            return std::any_of(pat.programs.begin(), pat.programs.end(), [&](const PatEntry &e) { return e.program == p.number && e.pmtPid == p.pmtPids.back(); });
+        };
         for (const PatEntry &e : pat.programs) {
-            bool known = std::any_of(m_index.programs.begin(), m_index.programs.end(),
-                                     [&](const ProgramInfo &p) { return p.number == e.program && p.pmtPid == e.pmtPid; });
+            const bool known = std::any_of(programs.begin(), programs.end(), [&](const ProgramInfo &p) { return p.number == e.program && p.pmtPids.back() == e.pmtPid; });
             if (known || e.pmtPid < 0x10 || e.pmtPid == kNullPid)
                 continue;
+            m_pids[static_cast<std::size_t>(e.pmtPid)].pmt = 0;
+            // The number is what makes a program; its PMT can move to another PID
+            auto moved = std::find_if(programs.begin(), programs.end(), [&](const ProgramInfo &p) { return pat.whole && p.number == e.program && !listed(p); });
+            if (moved != programs.end()) {
+                moved->pmtPids.push_back(e.pmtPid);
+                continue;
+            }
             ProgramInfo program;
             program.number = e.program;
             program.pmtPid = e.pmtPid;
-            m_index.programs.push_back(program);
-            m_pids[static_cast<std::size_t>(e.pmtPid)].pmt = 0;
+            program.pmtPids = {e.pmtPid};
+            programs.push_back(program);
+            m_current.emplace_back();
+        }
+        if (m_searching || !pat.whole)
+            return;
+        for (std::size_t k = 0; k < programs.size(); ++k)
+            if (!listed(programs[k]) && !m_current[k].streams.empty()) { // off the air
+                Pmt none;
+                none.program = programs[k].number;
+                change(k, none, n);
+            }
+    }
+
+    void takeCat(const std::vector<std::uint8_t> &descriptors)
+    {
+        std::vector<std::uint8_t> &all = m_index.caDescriptors;
+        forEachDescriptor(descriptors, [&](int tag, const std::uint8_t *p, std::size_t size) {
+            bool known = false;
+            forEachDescriptor(all, [&](int tag2, const std::uint8_t *q, std::size_t size2) { known = known || (tag == tag2 && size == size2 && std::equal(p, p + size, q)); });
+            if (!known)
+                all.insert(all.end(), p - 2, p + size);
+        });
+        takeKeys(descriptors, Codec::Emm, m_index.entitlements);
+    }
+
+    static void takeKeys(const std::vector<std::uint8_t> &descriptors, Codec codec, std::vector<StreamInfo> &keys)
+    {
+        for (const CaEntry &e : caEntries(descriptors)) {
+            if (e.pid == kNullPid || std::any_of(keys.begin(), keys.end(), [&](const StreamInfo &s) { return s.pid == e.pid; }))
+                continue;
+            StreamInfo s;
+            s.pid = e.pid;
+            s.type = e.system;
+            s.codec = codec;
+            keys.push_back(std::move(s));
         }
     }
 
-    void takePmt(int pid, const Pmt &pmt)
+    void takePmt(int pid, const Pmt &pmt, std::uint64_t n)
     {
         for (std::size_t k = 0; k < m_index.programs.size(); ++k) {
-            ProgramInfo &program = m_index.programs[k];
-            if (program.number != pmt.program || program.pmtPid != pid)
+            const ProgramInfo &program = m_index.programs[k];
+            if (program.number != pmt.program || program.pmtPids.back() != pid)
                 continue;
-            if (program.streams.empty()) {
-                program.descriptors = pmt.descriptors;
-                program.pmtVersion = pmt.version;
+            if (m_searching && (pmt.streams.empty() || !program.pmts.empty()))
+                continue;
+            if (program.pmts.empty() || !same(m_current[k], pmt))
+                change(k, pmt, n);
+        }
+    }
+
+    // Whatever the version says
+    static bool same(const Pmt &a, const Pmt &b)
+    {
+        return a.pcrPid == b.pcrPid && a.descriptors == b.descriptors
+            && std::equal(a.streams.begin(), a.streams.end(), b.streams.begin(), b.streams.end(),
+                          [](const PmtStream &x, const PmtStream &y) { return x.type == y.type && x.pid == y.pid && x.descriptors == y.descriptors; });
+    }
+
+    // From packet n on the program has these streams
+    void change(std::size_t k, const Pmt &pmt, std::uint64_t n)
+    {
+        ProgramInfo &program = m_index.programs[k];
+        m_current[k] = pmt;
+        if (program.streams.empty()) {
+            program.descriptors = pmt.descriptors;
+            program.pmtVersion = pmt.version;
+        }
+        if (pmt.pcrPid != kNullPid && (program.clocks.empty() || program.clocks.back().pid != pmt.pcrPid)) {
+            PidState &pid = m_pids[static_cast<std::size_t>(pmt.pcrPid)];
+            if (program.clocks.empty()) {
+                program.pcrPid = pmt.pcrPid;
+                program.clocks.push_back({0, UINT64_MAX, pmt.pcrPid});
+                pid.pcrOf.push_back(static_cast<int>(k));
+            } else if (std::find(pid.pcrArriving.begin(), pid.pcrArriving.end(), static_cast<int>(k)) == pid.pcrArriving.end()) {
+                pid.pcrArriving.push_back(static_cast<int>(k));
             }
-            if (pmt.pcrPid != kNullPid) {
-                auto &of = m_pids[static_cast<std::size_t>(pmt.pcrPid)].pcrOf;
-                if (std::find(of.begin(), of.end(), static_cast<int>(k)) == of.end())
-                    of.push_back(static_cast<int>(k));
-                if (program.pcrPid == kNullPid)
-                    program.pcrPid = pmt.pcrPid;
-            }
-            for (const PmtStream &e : pmt.streams) {
-                Codec codec = codecFromPmt(e.type, e.descriptors, pmt.descriptors);
-                if (const StreamInfo *known = program.stream(e.pid)) {
-                    if (known->type != e.type && !m_typeChanged) {
-                        m_typeChanged = true;
-                        m_index.warnings.push_back("The PMT changes the type of PID " + std::to_string(e.pid) + " within the file");
-                    }
-                    continue;
+        }
+        takeKeys(pmt.descriptors, Codec::Ecm, program.keys);
+
+        PmtChange c;
+        c.packet = n;
+        c.pmt = pmt;
+        c.pmt.streams.clear();
+        std::vector<Codec> codecs;
+        for (const PmtStream &e : pmt.streams) {
+            takeKeys(e.descriptors, Codec::Ecm, program.keys);
+            if (std::any_of(c.pmt.streams.begin(), c.pmt.streams.end(), [&](const PmtStream &x) { return x.pid == e.pid; }))
+                continue; // twice in the list
+            c.pmt.streams.push_back(e);
+            codecs.push_back(codecFromPmt(e.type, e.descriptors, pmt.descriptors));
+        }
+
+        // Which streams are the ones that were there before?
+        c.streams.assign(c.pmt.streams.size(), -1);
+        std::vector<char> used(program.streams.size());
+        auto assign = [&](auto fits) {
+            for (std::size_t i = 0; i < c.streams.size(); ++i) {
+                std::uint64_t latest = 0;
+                for (std::size_t j = 0; j < used.size() && c.streams[i] < 0; ++j) {
+                    const StreamInfo &s = program.streams[j];
+                    if (!used[j] && s.type == c.pmt.streams[i].type && s.codec == codecs[i] && fits(s, c.pmt.streams[i].pid))
+                        latest = std::max(latest, s.parts.back().end);
                 }
+                for (std::size_t j = 0; latest && j < used.size() && c.streams[i] < 0; ++j) {
+                    const StreamInfo &s = program.streams[j];
+                    if (!used[j] && s.type == c.pmt.streams[i].type && s.codec == codecs[i] && fits(s, c.pmt.streams[i].pid) && s.parts.back().end == latest) {
+                        c.streams[i] = static_cast<int>(j);
+                        used[j] = 1;
+                    }
+                }
+            }
+        };
+        assign([](const StreamInfo &s, int pid) { return s.parts.back().pid == pid; });
+        assign([](const StreamInfo &s, int pid) { return std::any_of(s.parts.begin(), s.parts.end(), [&](const StreamPart &p) { return p.pid == pid; }); });
+        assign([](const StreamInfo &s, int) { return s.kind == StreamKind::Video; }); // the picture goes on on another PID
+
+        if (!program.pmts.empty())
+            for (int j : program.pmts.back().streams)
+                if (!used[static_cast<std::size_t>(j)]) {
+                    EsState &es = state(k, static_cast<std::size_t>(j));
+                    es.leaving = true;
+                    es.since = program.pcrs.empty() ? -1 : program.pcrs.back().pcr;
+                }
+        for (std::size_t i = 0; i < c.streams.size(); ++i) {
+            const PmtStream &e = c.pmt.streams[i];
+            if (c.streams[i] >= 0) {
+                const StreamInfo &s = program.streams[static_cast<std::size_t>(c.streams[i])];
+                state(k, static_cast<std::size_t>(c.streams[i])).leaving = false;
+                if (s.parts.back().end == UINT64_MAX && s.parts.back().pid == e.pid)
+                    continue;
+            } else {
                 StreamInfo s;
                 s.pid = e.pid;
                 s.type = e.type;
-                s.codec = codec;
-                s.kind = codecKind(codec);
+                s.codec = codecs[i];
+                s.kind = codecKind(s.codec);
                 s.descriptors = e.descriptors;
-                forEachDescriptor(e.descriptors, [&](int tag, const std::uint8_t *d, std::size_t n) {
-                    if ((tag == 0x0A || tag == 0x59 || tag == 0x56) && n >= 3 && s.language.empty())
+                forEachDescriptor(e.descriptors, [&](int tag, const std::uint8_t *d, std::size_t size) {
+                    if ((tag == 0x0A || tag == 0x59 || tag == 0x56) && size >= 3 && s.language.empty())
                         s.language.assign(reinterpret_cast<const char *>(d), 3);
                 });
                 EsState es;
                 es.program = static_cast<int>(k);
-                es.stream = static_cast<int>(program.streams.size());
-                es.parser = VideoParser(codec);
+                es.stream = c.streams[i] = static_cast<int>(program.streams.size());
+                es.sections = codecUsesSections(s.codec);
+                es.parser = VideoParser(s.codec);
+                if (s.kind == StreamKind::Video && !codecIsLayer(s.codec)
+                    && std::any_of(program.streams.begin(), program.streams.end(), [](const StreamInfo &x) { return x.kind == StreamKind::Video && !codecIsLayer(x.codec) && x.parts.back().end != UINT64_MAX; }))
+                    m_index.warnings.push_back("Program " + std::to_string(program.number) + ": the video changes to " + codecName(s.codec) + " within the file. Only the part before can be edited; "
+                                               "everything is sent with \"Keep packets\"");
                 program.streams.push_back(std::move(s));
-                if (!codecUsesSections(codec))
-                    m_pids[static_cast<std::size_t>(e.pid)].streams.push_back(std::move(es));
+                m_states.push_back(std::move(es));
             }
+            program.streams[static_cast<std::size_t>(c.streams[i])].parts.push_back({n, UINT64_MAX, e.pid});
+            PidState &pid = m_pids[static_cast<std::size_t>(e.pid)];
+            (program.pmts.empty() ? pid.streams : pid.arriving).push_back(&state(k, static_cast<std::size_t>(c.streams[i])));
         }
+        program.pmts.push_back(std::move(c));
+    }
+
+    EsState &state(std::size_t program, std::size_t stream)
+    {
+        return *std::find_if(m_states.begin(), m_states.end(), [&](const EsState &s) { return s.program == static_cast<int>(program) && s.stream == static_cast<int>(stream); });
+    }
+
+    // The last part but 'later' ends before packet n
+    void stop(EsState &es, std::uint64_t n, std::size_t later = 0)
+    {
+        std::vector<StreamPart> &parts = stream(es).parts;
+        StreamPart &part = parts[parts.size() - 1 - later];
+        part.end = n;
+        finishUnit(es);
+        auto &here = m_pids[static_cast<std::size_t>(part.pid)].streams;
+        here.erase(std::remove(here.begin(), here.end(), &es), here.end());
+    }
+
+    // The first PES packet on a PID after a PMT that gives it to other streams
+    void arrive(PidState &pid, std::uint64_t n)
+    {
+        for (EsState *es : pid.arriving) {
+            const std::vector<EsState *> here = pid.streams;
+            for (EsState *old : here) // had the PID before
+                if (old->program == es->program && old != es)
+                    stop(*old, n);
+            std::vector<StreamPart> &parts = stream(*es).parts;
+            if (parts.size() > 1 && parts[parts.size() - 2].end == UINT64_MAX)
+                stop(*es, n, 1);
+            parts.back().begin = n;
+            es->leaving = false;
+            pid.streams.push_back(es);
+        }
+        pid.arriving.clear();
+    }
+
+    // The clock of a program goes on on another PID
+    void clockArrives(PidState &pid, std::uint64_t n)
+    {
+        for (int k : pid.pcrArriving) {
+            std::vector<StreamPart> &clocks = m_index.programs[static_cast<std::size_t>(k)].clocks;
+            auto &of = m_pids[static_cast<std::size_t>(clocks.back().pid)].pcrOf;
+            of.erase(std::remove(of.begin(), of.end(), k), of.end());
+            clocks.back().end = n;
+            clocks.push_back({n, UINT64_MAX, m_current[static_cast<std::size_t>(k)].pcrPid});
+            pid.pcrOf.push_back(k);
+        }
+        pid.pcrArriving.clear();
+    }
+
+    // A stream that the PMT does not have any more is not waited for longer than two seconds
+    void leave(int program, std::int64_t pcr, std::uint64_t n)
+    {
+        for (EsState &es : m_states)
+            if (es.leaving && es.program == program && stream(es).parts.back().end == UINT64_MAX) {
+                const std::int64_t passed = wrapDiff(pcr, es.since, kPcrWrap);
+                if (es.since < 0 || passed < 0 || passed > 2 * kSecond)
+                    stop(es, n);
+            }
     }
 
     void packet(const std::uint8_t *p, std::uint64_t n)
@@ -238,9 +462,20 @@ private:
         ++pid.packets;
         if (packetPid(p) == kNullPid)
             return;
-        if (packetHasPcr(p))
-            for (int program : pid.pcrOf)
-                m_index.programs[static_cast<std::size_t>(program)].pcrs.push_back({n, packetPcr(p)});
+        if (!pid.arriving.empty() && packetUnitStart(p) && packetHasPayload(p))
+            arrive(pid, n);
+        for (const EsState *es : pid.streams)
+            ++stream(*es).packets;
+        if (packetHasPcr(p)) {
+            if (!pid.pcrArriving.empty())
+                clockArrives(pid, n);
+            for (int program : pid.pcrOf) {
+                ProgramInfo &info = m_index.programs[static_cast<std::size_t>(program)];
+                info.pcrs.push_back({n, packetPcr(p)});
+                if (info.pmts.size() > 1)
+                    leave(program, packetPcr(p), n);
+            }
+        }
         if (!packetHasPayload(p))
             return;
         const int cc = packetCc(p);
@@ -249,24 +484,56 @@ private:
                 pid.repeated = true;
                 return; // sent twice, which is allowed once
             }
-            if (!packetDiscontinuity(p))
+            if (!packetDiscontinuity(p)) {
                 ++pid.ccErrors;
+                for (const EsState *es : pid.streams)
+                    ++stream(*es).ccErrors;
+            }
         }
         pid.repeated = false;
         pid.cc = cc;
         if (packetScrambling(p)) {
             ++pid.scrambled;
+            for (EsState *es : pid.streams)
+                sealed(*es, p, n);
             return;
         }
         if (pid.pmt != -1)
-            tables(p);
-        for (EsState &es : pid.streams)
-            element(es, p, n);
+            tables(p, n);
+        for (EsState *es : pid.streams)
+            if (!es->sections)
+                element(*es, p, n);
     }
 
     StreamInfo &stream(const EsState &es)
     {
         return m_index.programs[static_cast<std::size_t>(es.program)].streams[static_cast<std::size_t>(es.stream)];
+    }
+
+    // Of an encrypted PES packet only its place and the flags of the transport stream are known
+    void sealed(EsState &es, const std::uint8_t *p, std::uint64_t n)
+    {
+        StreamInfo &s = stream(es);
+        ++s.scrambled;
+        if (es.sections)
+            return;
+        if (packetUnitStart(p)) {
+            finishUnit(es);
+            PesUnit unit;
+            unit.packet = n;
+            if (packetRandomAccess(p))
+                unit.flags |= PesUnit::RandomAccess;
+            s.units.push_back(unit);
+            es.open = true;
+        }
+        if (!es.open)
+            return;
+        PesUnit &unit = s.units.back();
+        unit.type = PesUnit::kSealed;
+        unit.lastPacket = n;
+        ++unit.packets;
+        unit.size += static_cast<std::uint32_t>(kPacketSize - packetPayloadOffset(p));
+        es.parsed = true; // as far as it goes
     }
 
     void element(EsState &es, const std::uint8_t *p, std::uint64_t n)
@@ -284,7 +551,7 @@ private:
                 unit.flags |= PesUnit::RandomAccess;
             s.units.push_back(unit);
             es.open = true;
-            es.parsed = es.header = false;
+            es.parsed = es.header = es.begins = false;
             es.nextTry = 0;
             es.data.clear();
         }
@@ -344,6 +611,7 @@ private:
         s.video = es.parser.format();
         if (!found)
             return;
+        es.begins = !info.continues;
         unit.type = info.type;
         unit.flags = static_cast<std::uint8_t>(unit.flags & ~PesUnit::RandomAccess);
         if (info.randomAccess)
@@ -365,11 +633,22 @@ private:
         es.open = false;
         StreamInfo &s = stream(es);
         PesUnit &unit = s.units.back();
+        if (s.kind == StreamKind::Video && es.header) {
+            if (!es.parsed)
+                picture(es, s, unit, true);
+            // Large pictures can be in several PES packets; only the first one has a PTS
+            if (es.parser.supported() && !es.begins && unit.rawPts < 0 && !unit.sealed() && s.units.size() > 1 && !s.units[s.units.size() - 2].sealed()) {
+                PesUnit &whole = s.units[s.units.size() - 2];
+                whole.lastPacket = unit.lastPacket;
+                whole.packets += unit.packets;
+                whole.size += unit.size;
+                s.units.pop_back();
+            }
+            return;
+        }
         if (es.parsed || !es.header)
             return;
-        if (s.kind == StreamKind::Video)
-            picture(es, s, unit, true);
-        else if (s.kind == StreamKind::Audio)
+        if (s.kind == StreamKind::Audio)
             unit.order = static_cast<std::int32_t>(
                 parseAudioFrames(s.codec, es.data.data() + unit.headerSize, es.data.size() - unit.headerSize, s.audio).size());
     }
@@ -378,16 +657,32 @@ private:
     {
         std::map<int, std::string> labels{{0, "PAT"}, {1, "CAT"}, {0x10, "NIT"}, {0x11, "SDT/BAT"}, {0x12, "EIT"}, {0x13, "RST"}, {0x14, "TDT/TOT"}, {kNullPid, "Null packets"}};
         for (ProgramInfo &program : m_index.programs) {
-            labels[program.pmtPid] = "PMT of program " + std::to_string(program.number);
-            for (StreamInfo &s : program.streams) {
-                const PidState &pid = m_pids[static_cast<std::size_t>(s.pid)];
-                s.packets = pid.packets;
-                s.ccErrors = pid.ccErrors;
-                s.scrambled = pid.scrambled;
-                labels[s.pid] = s.description();
+            for (int pid : program.pmtPids)
+                labels[pid] = "PMT of program " + std::to_string(program.number);
+            for (const StreamInfo &s : program.streams)
+                for (const StreamPart &part : s.parts) {
+                    std::string &label = labels[part.pid];
+                    const std::string text = s.description();
+                    if (label.find(text) == std::string::npos)
+                        label += (label.empty() ? "" : ", then ") + text;
+                }
+            for (const PmtChange &c : program.pmts)
+                if (c.pmt.pcrPid != kNullPid && !labels.count(c.pmt.pcrPid))
+                    labels[c.pmt.pcrPid] = "PCR of program " + std::to_string(program.number);
+            for (StreamInfo &s : program.keys) {
+                s.packets = m_pids[static_cast<std::size_t>(s.pid)].packets;
+                labels.emplace(s.pid, "ECM of program " + std::to_string(program.number));
             }
-            if (program.pcrPid != kNullPid && !labels.count(program.pcrPid))
-                labels[program.pcrPid] = "PCR of program " + std::to_string(program.number);
+            if (program.pmts.size() > 1)
+                m_index.warnings.push_back("Program " + std::to_string(program.number) + ": its streams or their descriptions (PMT) change " + std::to_string(program.pmts.size() - 1)
+                                           + (program.pmts.size() > 2 ? " times" : " time") + " within the file");
+            if (program.encrypted())
+                m_index.warnings.push_back("Program " + std::to_string(program.number) + " is encrypted: its time stamps cannot be changed, and pictures cannot be shown. "
+                                           "It can be cut, but not joined");
+        }
+        for (StreamInfo &s : m_index.entitlements) {
+            s.packets = m_pids[static_cast<std::size_t>(s.pid)].packets;
+            labels.emplace(s.pid, "EMM");
         }
         for (std::size_t i = 0; i < m_pids.size(); ++i) {
             const PidState &pid = m_pids[i];
@@ -400,7 +695,9 @@ private:
     TsReader &m_reader;
     std::vector<PidState> m_pids;
     std::map<int, SectionAssembler> m_assemblers;
-    bool m_typeChanged = false;
+    std::deque<EsState> m_states;
+    std::vector<Pmt> m_current; // for each program
+    bool m_searching = true;
 };
 
 // ---- Recovery of PTS and DTS ----
@@ -467,7 +764,7 @@ void recoverDecodeTimes(StreamInfo &s, const ClockMap &clock, bool repair)
         const std::int64_t raw = u[i].rawDts >= 0 ? u[i].rawDts : u[i].rawPts;
         if (raw >= 0)
             found[i] = clock.resolve(raw, u[i].packet);
-        else
+        else if (!u[i].sealed())
             ++s.stamps.missing;
     }
     auto plausible = [&](std::size_t i, Ticks t) { return t - arrival[i] >= -kSecond && t - arrival[i] <= 12 * kSecond; };
@@ -492,6 +789,12 @@ void recoverDecodeTimes(StreamInfo &s, const ClockMap &clock, bool repair)
     }
     if (first == count) {
         // Not a single usable stamp: decode as soon as possible without a frame being late
+        if (std::any_of(u.begin(), u.end(), [](const PesUnit &x) { return x.sealed(); })) {
+            // Encrypted: how long frames wait is not known, only that they follow each other
+            for (PesUnit &x : u)
+                x.dts = clock.at(x.lastPacket) + 100 * kMillisecond;
+            return;
+        }
         Ticks t = 0, start = 0;
         for (std::size_t i = 0; i < count; ++i) {
             start = std::max(start, clock.at(u[i].lastPacket) - t);
@@ -638,6 +941,43 @@ void recoverPresentationTimes(StreamInfo &s)
     }
 }
 
+// Which PES packets need a PTS that they do not have? The first one, and so many of the others that
+// no two PTS that follow each other are more than 0.7 s apart (H.222.0, 2.7.4).
+void markMissing(StreamInfo &s, bool all)
+{
+    constexpr Ticks kLimit = 700 * kMillisecond;
+    std::vector<PesUnit> &u = s.units;
+    auto present = [&](std::size_t i) { return u[i].rawPts >= 0 || u[i].sealed(); };
+    auto insert = [&](std::size_t i) {
+        u[i].flags |= PesUnit::InsertStamps;
+        ++s.stamps.inserted;
+    };
+    if (all) {
+        for (std::size_t i = 0; i < u.size(); ++i)
+            if (!present(i))
+                insert(i);
+        return;
+    }
+    if (!present(0))
+        insert(0);
+    for (std::size_t last = 0, next = 1; next < u.size(); ++next) {
+        if (!present(next) && next + 1 < u.size())
+            continue;
+        // From one PTS to the next one in the file, or to the end
+        while (u[next].pts - u[last].pts > kLimit) {
+            std::size_t best = last + 1;
+            for (std::size_t i = best; i < next && u[i].dts - u[last].pts <= kLimit; ++i)
+                if (u[i].pts - u[last].pts <= kLimit)
+                    best = i;
+            if (best >= next)
+                break; // a gap in the stream
+            insert(best);
+            last = best;
+        }
+        last = next;
+    }
+}
+
 void recoverStream(StreamInfo &s, const ClockMap &clock, const RecoveryOptions &options)
 {
     s.stamps = StampReport{};
@@ -650,8 +990,11 @@ void recoverStream(StreamInfo &s, const ClockMap &clock, const RecoveryOptions &
     if (s.kind != StreamKind::Video && s.kind != StreamKind::Audio) {
         // Subtitles and data come when they come: only onto the common clock
         for (PesUnit &u : s.units) {
-            if (u.rawPts < 0)
+            if (u.rawPts < 0) {
+                if (u.sealed())
+                    u.pts = u.dts = clock.at(u.lastPacket) + 100 * kMillisecond;
                 continue;
+            }
             u.pts = u.dts = clock.resolve(u.rawPts, u.packet);
             // It may be a video that is not known: the DTS keeps its distance
             const Ticks delay = u.rawDts >= 0 ? wrapDiff(u.rawPts, u.rawDts, kPtsWrap) * 300 : 0;
@@ -660,20 +1003,14 @@ void recoverStream(StreamInfo &s, const ClockMap &clock, const RecoveryOptions &
         }
         return;
     }
+    if (s.units.size() > 1 && s.units.front().sealed() && s.units.back().sealed() && !medianStep(s))
+        s.unitDuration = (clock.at(s.units.back().packet) - clock.at(s.units.front().packet)) / static_cast<Ticks>(s.units.size() - 1);
     recoverDecodeTimes(s, clock, options.repairStamps);
     recoverPresentationTimes(s);
 
-    Ticks lastStamp = kNoTime;
-    for (PesUnit &u : s.units) {
-        const bool present = u.rawPts >= 0;
-        if (!present && options.insert != InsertStamps::Never
-            && (options.insert == InsertStamps::Always || lastStamp == kNoTime || u.dts - lastStamp > 700 * kMillisecond)) {
-            u.flags |= PesUnit::InsertStamps;
-            ++s.stamps.inserted;
-        }
-        if (present || (u.flags & PesUnit::InsertStamps))
-            lastStamp = u.dts;
-    }
+    s.mayInsert = options.insert != InsertStamps::Never;
+    if (s.mayInsert)
+        markMissing(s, options.insert == InsertStamps::Always);
     ClockCursor cursor(&clock);
     for (const PesUnit &u : s.units)
         if (cursor.at(u.lastPacket) > u.dts)
@@ -776,6 +1113,14 @@ void recoverProgram(ProgramInfo &p, const RecoveryOptions &options, std::vector<
 
     p.origin = 0;
     p.duration = 0;
+    if (p.reference >= 0) {
+        StreamInfo &s = p.streams[static_cast<std::size_t>(p.reference)];
+        if (s.kind == StreamKind::Video && s.units.front().sealed() && std::none_of(s.units.begin(), s.units.end(), [](const PesUnit &u) { return u.randomAccess(); })) {
+            warnings.push_back(label + "the encrypted video does not mark its key frames. It can be cut at any picture, but it is only shown from the next key frame on");
+            for (PesUnit &u : s.units)
+                u.flags |= PesUnit::RandomAccess;
+        }
+    }
     if (const StreamInfo *s = p.referenceStream()) {
         Ticks begin = kNoTime, end = kNoTime;
         for (std::size_t i = 0; i < s->units.size(); ++i) {
@@ -905,11 +1250,12 @@ std::ptrdiff_t keyUnitAfter(const ProgramInfo &program, Ticks position)
     return -1;
 }
 
-bool readPes(TsReader &reader, int pid, const PesUnit &unit, std::vector<std::uint8_t> &out)
+bool readPes(TsReader &reader, const StreamInfo &stream, const PesUnit &unit, std::vector<std::uint8_t> &out)
 {
     out.clear();
     if (!reader.seek(unit.packet))
         return false;
+    const int pid = stream.pidAt(unit.packet);
     int cc = -1;
     while (reader.position() <= unit.lastPacket) {
         const std::uint8_t *p = reader.next();
@@ -920,7 +1266,10 @@ bool readPes(TsReader &reader, int pid, const PesUnit &unit, std::vector<std::ui
         if (packetCc(p) == cc)
             continue; // sent twice
         cc = packetCc(p);
-        out.insert(out.end(), p + packetPayloadOffset(p), p + kPacketSize);
+        int from = packetPayloadOffset(p);
+        if (packetUnitStart(p) && !out.empty() && from + 9 <= kPacketSize && !p[from] && !p[from + 1] && p[from + 2] == 1)
+            from = std::min(from + 9 + p[from + 8], kPacketSize); // the picture goes on in another PES packet
+        out.insert(out.end(), p + from, p + kPacketSize);
     }
     return out.size() >= unit.headerSize && !out.empty();
 }

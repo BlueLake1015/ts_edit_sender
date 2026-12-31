@@ -190,7 +190,10 @@ static void rates()
         settle(50);
         while (receiver.hasPendingDatagrams())
             receiver.readDatagram(nullptr, 0);
-        return test::demux(all);
+        const test::Demuxed d = test::demux(all, true);
+        if (!d.problem.empty() || !d.ccErrors.empty()) // datagrams that this program was too slow to read?
+            std::printf("received %zu bytes, %zu PIDs with wrong counters, %s\n", all.size(), d.ccErrors.size(), d.problem.c_str());
+        return d;
     };
     test::Demuxed d = received();
     const auto &pcr = d.pcr[0x100];

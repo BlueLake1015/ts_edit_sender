@@ -1,6 +1,7 @@
 #include "tscore/Timeline.h"
 
 #include "PesTools.h"
+#include "ReceiverModel.h"
 
 #include <algorithm>
 #include <cmath>
@@ -79,7 +80,7 @@ class ClipPlanner
 {
 public:
     // 'rest' is the one of the clip before and gets the one of this clip
-    ClipPlanner(const Clip &clip, ClipPlan &plan, AudioRest &rest) : m_clip(clip), m_plan(plan), m_rest(rest) {}
+    ClipPlanner(const Clip &clip, ClipPlan &plan, AudioRest &rest, bool entitlements) : m_clip(clip), m_plan(plan), m_rest(rest), m_entitlements(entitlements) {}
 
     bool run(std::string &error)
     {
@@ -171,9 +172,28 @@ public:
             packetsOf(m_plan.streams[i]);
         }
         m_rest = std::move(rest);
+        for (StreamPlan &p : m_plan.streams)
+            if (std::any_of(p.stream->units.begin() + static_cast<std::ptrdiff_t>(p.begin), p.stream->units.begin() + static_cast<std::ptrdiff_t>(p.end), [](const PesUnit &u) { return u.sealed(); })) {
+                // Encrypted: the packets as they are
+                p.byPosition = m_plan.encrypted = true;
+                p.notBefore = kNoTime;
+                p.delay = 0;
+                p.rebuilt.clear();
+                p.decoding.clear();
+            }
+        for (StreamPlan &p : m_plan.streams) {
+            ClockCursor clock(&m_program->clock);
+            for (std::size_t i = p.begin; i < p.end; ++i)
+                if (const Ticks dts = p.dts(i); dts != kNoTime)
+                    p.late = std::max(p.late, clock.at(p.stream->units[i].lastPacket) - dts);
+            if (p.stream->kind == StreamKind::Audio) // when encrypted sound is decoded is not known: it comes exactly as in the file
+                p.buffer = p.byPosition && p.begin < p.end ? 1 : soundBuffer(*p.stream);
+            else if (p.stream->kind == StreamKind::Video)
+                p.buffer = pictureBuffer(p);
+        }
         bool any = false;
         for (const StreamPlan &p : m_plan.streams) {
-            if (p.byPosition || p.begin >= p.end)
+            if (p.begin >= p.end)
                 continue;
             m_plan.firstPacket = any ? std::min(m_plan.firstPacket, p.firstPacket) : p.firstPacket;
             m_plan.lastPacket = any ? std::max(m_plan.lastPacket, p.lastPacket) : p.lastPacket;
@@ -183,11 +203,20 @@ public:
             error = name + ": the clip is empty";
             return false;
         }
+        chooseTables();
         for (StreamPlan &p : m_plan.streams)
-            if (p.byPosition) {
+            if (p.byPosition && p.begin >= p.end) {
                 p.firstPacket = m_plan.firstPacket;
                 p.lastPacket = m_plan.lastPacket;
             }
+        if (m_plan.encrypted) {
+            const std::int64_t base = m_program->clock.baseAt(m_plan.firstPacket);
+            for (const ClockMap::Node &n : m_program->clock.nodes())
+                if (n.packet > m_plan.firstPacket && n.packet <= m_plan.lastPacket && n.base != base) {
+                    error = name + ": the clock jumps within this clip. The time stamps of encrypted programs cannot be adapted to that; choose a part without the jump, or \"Keep packets\"";
+                    return false;
+                }
+        }
         m_plan.firstRelease = INT64_MAX;
         for (const StreamPlan &p : m_plan.streams)
             if (p.byPosition || p.begin < p.end)
@@ -196,6 +225,54 @@ public:
     }
 
 private:
+    // How much of the pictures waits in the receiver at most, with the timing of the file (and none of
+    // them late). The buffer that the encoder counted on is at least that large.
+    std::int64_t pictureBuffer(const StreamPlan &p) const
+    {
+        const std::vector<PesUnit> &u = p.stream->units;
+        ClockCursor clock(&m_program->clock);
+        std::int64_t fill = 0, most = 0;
+        std::size_t gone = p.begin;
+        for (std::size_t i = p.begin; i < p.end; ++i) {
+            fill += u[i].size;
+            const Ticks now = clock.at(u[i].lastPacket);
+            while (gone < i && p.dts(gone) + p.late <= now)
+                fill -= u[gone++].size;
+            most = std::max(most, fill);
+        }
+        return most + intakeRate(*p.stream) / 8 / 200; // in front of it is one for 5 ms of the highest rate
+    }
+
+    // The PMTs of the clip, and the streams that are in none of them
+    void chooseTables()
+    {
+        const std::vector<PmtChange> &pmts = m_program->pmts;
+        std::set<const StreamInfo *> listed;
+        for (std::size_t i = 0; i < pmts.size(); ++i) {
+            if ((i + 1 < pmts.size() && pmts[i + 1].packet <= m_plan.firstPacket) || (i && pmts[i].packet > m_plan.lastPacket))
+                continue;
+            PmtStep step{pmts[i].packet, pmts[i].pmt, {}};
+            for (int k : pmts[i].streams)
+                step.streams.push_back(&m_program->streams[static_cast<std::size_t>(k)]);
+            listed.insert(step.streams.begin(), step.streams.end());
+            m_plan.pmts.push_back(std::move(step));
+        }
+        auto &streams = m_plan.streams;
+        streams.erase(std::remove_if(streams.begin(), streams.end(), [&](const StreamPlan &p) { return p.begin >= p.end && !listed.count(p.stream); }), streams.end());
+        auto keys = [&](const std::vector<StreamInfo> &all) {
+            for (const StreamInfo &s : all)
+                if (s.packets) {
+                    StreamPlan p;
+                    p.stream = &s;
+                    p.byPosition = true;
+                    streams.push_back(std::move(p));
+                }
+        };
+        keys(m_program->keys);
+        if (m_entitlements)
+            keys(m_clip.file->entitlements);
+    }
+
     // Subtitles and data by their stamps, a second video like the first by its key frames
     void otherRange(StreamPlan &p)
     {
@@ -306,7 +383,7 @@ private:
             return 0;
 
         auto cut = [&](std::size_t unit, bool head, bool tail) {
-            if (!readPes(m_reader, s.pid, u[unit], pes) || pes.size() < 9)
+            if (!readPes(m_reader, s, u[unit], pes) || pes.size() < 9)
                 return;
             const std::size_t header = u[unit].headerSize;
             AudioFormat format;
@@ -329,7 +406,7 @@ private:
             std::size_t stop = tail ? frames[b - 1].offset + frames[b - 1].size : pes.size() - header;
             if (stop > pes.size() - header) {
                 // The last frame continues in the next PES packet
-                if (unit + 1 < u.size() && readPes(m_reader, s.pid, u[unit + 1], more) && more.size() > u[unit + 1].headerSize) {
+                if (unit + 1 < u.size() && readPes(m_reader, s, u[unit + 1], more) && more.size() > u[unit + 1].headerSize) {
                     std::size_t need = std::min(stop - (pes.size() - header), more.size() - u[unit + 1].headerSize);
                     pes.insert(pes.end(), more.begin() + u[unit + 1].headerSize, more.begin() + u[unit + 1].headerSize + static_cast<std::ptrdiff_t>(need));
                 }
@@ -368,6 +445,7 @@ private:
     const Clip &m_clip;
     ClipPlan &m_plan;
     AudioRest &m_rest;
+    bool m_entitlements;
     const ProgramInfo *m_program = nullptr;
     TsReader m_reader;
 };
@@ -406,8 +484,6 @@ void assignPids(TrackPlan &track, PidAllocator &pids, std::vector<std::string> &
     for (std::size_t c = 0; c < track.clips.size(); ++c) {
         ClipPlan &clip = track.clips[c];
         std::vector<char> taken(slots.size());
-        clip.pmt.program = track.programNumber;
-        clip.pmt.descriptors = clip.program->descriptors;
         for (StreamPlan &p : clip.streams) {
             const StreamInfo &s = *p.stream;
             // The next free stream of the same kind. Another codec gets another PID: receivers notice
@@ -431,7 +507,6 @@ void assignPids(TrackPlan &track, PidAllocator &pids, std::vector<std::string> &
                 found = slots.size() - 1;
             }
             p.outPid = slots[found].pid;
-            clip.pmt.streams.push_back({s.type, p.outPid, s.descriptors});
         }
     }
     track.pcrPid = slots.empty() ? kNullPid : slots.front().pid;
@@ -439,8 +514,47 @@ void assignPids(TrackPlan &track, PidAllocator &pids, std::vector<std::string> &
         for (std::size_t i = slots.size(); i-- > 0;)
             if (slots[i].kind == kind && !codecIsLayer(slots[i].codec))
                 track.pcrPid = slots[i].pid;
-    for (ClipPlan &clip : track.clips)
-        clip.pmt.pcrPid = track.pcrPid;
+    for (ClipPlan &clip : track.clips) {
+        std::map<int, int> keys;
+        for (const StreamPlan &p : clip.streams)
+            if (p.stream->codec == Codec::Ecm)
+                keys[p.stream->pid] = p.outPid;
+        for (PmtStep &step : clip.pmts) {
+            std::vector<PmtStream> streams;
+            for (std::size_t i = 0; i < step.streams.size(); ++i)
+                for (const StreamPlan &p : clip.streams)
+                    if (p.stream == step.streams[i]) {
+                        streams.push_back({step.pmt.streams[i].type, p.outPid, step.pmt.streams[i].descriptors});
+                        moveCaPids(streams.back().descriptors, keys);
+                    }
+            step.pmt.program = track.programNumber;
+            step.pmt.pcrPid = track.pcrPid;
+            step.pmt.streams = std::move(streams);
+            moveCaPids(step.pmt.descriptors, keys);
+        }
+    }
+}
+
+// The CAT of the output: where the EMMs of all files are
+void collectCa(TimelinePlan &plan)
+{
+    std::set<std::vector<std::uint8_t>> known;
+    for (const TrackPlan &track : plan.tracks)
+        for (const ClipPlan &clip : track.clips) {
+            std::map<int, int> keys;
+            for (const StreamPlan &p : clip.streams)
+                if (p.stream->codec == Codec::Emm)
+                    keys[p.stream->pid] = p.outPid;
+            if (keys.empty())
+                continue;
+            std::vector<std::uint8_t> all = clip.file->caDescriptors;
+            moveCaPids(all, keys);
+            forEachDescriptor(all, [&](int, const std::uint8_t *p, std::size_t n) {
+                const std::vector<std::uint8_t> one(p - 2, p + n);
+                if (plan.caDescriptors.size() + one.size() + 12 <= kMaxSection && known.insert(one).second)
+                    plan.caDescriptors.insert(plan.caDescriptors.end(), one.begin(), one.end());
+            });
+        }
 }
 
 // ---- Rate and delay ----
@@ -451,22 +565,30 @@ struct Job
     Ticks end = 0; // last packet available
     Ticks deadline = 0;
     double packets = 0;
+    std::size_t id = 0;
+    bool picture = false;
+    Ticks early = 0;       // it can wait so long after its release
+    Ticks *lead = nullptr; // StreamPlan::lead
 };
 
-void addJobs(const TimelinePlan &plan, int passes, std::vector<Job> &jobs)
+// With 'keep' the jobs of that pass know where their lead belongs
+void addJobs(TimelinePlan &plan, int passes, std::vector<Job> &jobs, int keep = -1)
 {
-    for (const TrackPlan &track : plan.tracks) {
+    for (TrackPlan &track : plan.tracks) {
         std::map<int, Ticks> previousEnd;
         Ticks position = plan.lead;
         for (int pass = 0; pass < passes; ++pass)
-            for (const ClipPlan &clip : track.clips) {
-                for (const StreamPlan &p : clip.streams) {
+            for (ClipPlan &clip : track.clips) {
+                for (StreamPlan &p : clip.streams) {
                     ClockCursor clock(&clip.program->clock);
+                    const Ticks early = p.buffer ? std::max<Ticks>(plan.delay - p.late, 0) : 0;
+                    if (keep == pass && early)
+                        p.lead.assign(p.end - p.begin, 0);
                     const Ticks shift = position - clip.start + p.delay;
                     auto known = previousEnd.find(p.outPid);
                     Ticks blocked = known == previousEnd.end() ? INT64_MIN : known->second; // the clip before comes first on this PID
                     Ticks end = blocked;
-                    for (std::size_t i = p.begin; i < p.end && !p.byPosition; ++i) {
+                    for (std::size_t i = p.begin; i < p.end; ++i) {
                         const PesUnit &u = p.stream->units[i];
                         if (!p.keeps(i) || u.dts == kNoTime)
                             continue;
@@ -475,6 +597,10 @@ void addJobs(const TimelinePlan &plan, int passes, std::vector<Job> &jobs)
                         job.end = std::max(clock.at(u.lastPacket) + shift, job.release);
                         job.deadline = p.dts(i) + shift;
                         job.packets = u.packets;
+                        job.early = early;
+                        job.picture = p.stream->kind == StreamKind::Video;
+                        if (keep == pass && early)
+                            job.lead = &p.lead[i - p.begin];
                         end = std::max(end, job.end);
                         jobs.push_back(job);
                     }
@@ -487,7 +613,8 @@ void addJobs(const TimelinePlan &plan, int passes, std::vector<Job> &jobs)
 }
 
 // Plays the multiplexer through: how late does the latest frame get at this rate?
-double latest(const std::vector<Job> &jobs, double ticksPerPacket)
+// 'late' gets the deadlines of those that are later than 'most'.
+double latest(const std::vector<Job> &jobs, double ticksPerPacket, Ticks most = 0, std::vector<Ticks> *late = nullptr)
 {
     struct Waiting
     {
@@ -511,7 +638,10 @@ double latest(const std::vector<Job> &jobs, double ticksPerPacket)
         const double next = i < jobs.size() ? static_cast<double>(jobs[i].release) : 1e300;
         if (now + left[j] <= next) {
             now += left[j];
-            worst = std::max(worst, std::max(now, static_cast<double>(jobs[j].end)) - static_cast<double>(jobs[j].deadline));
+            const double lateness = std::max(now, static_cast<double>(jobs[j].end)) - static_cast<double>(jobs[j].deadline);
+            worst = std::max(worst, lateness);
+            if (late && lateness > static_cast<double>(most))
+                late->push_back(jobs[j].deadline);
             queue.pop();
         } else {
             left[j] -= next - now;
@@ -520,6 +650,66 @@ double latest(const std::vector<Job> &jobs, double ticksPerPacket)
     }
     return worst;
 }
+
+// Frames that are sent earlier than in the file, compared to their stamps, fill the buffer of the
+// receiver. How long can each of them wait for room there without making others late?
+void findLeads(TimelinePlan &plan, bool loop, double ticksPerPacket)
+{
+    const int passes = loop ? 3 : 1;
+    std::vector<Job> jobs;
+    addJobs(plan, passes, jobs, passes / 2);
+    if (std::none_of(jobs.begin(), jobs.end(), [](const Job &j) { return j.early > 0; }))
+        return;
+    // From the end: each frame is complete at its DTS, or when the one after it has to begin
+    std::vector<std::size_t> order(jobs.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return jobs[a].deadline > jobs[b].deadline; });
+    std::vector<Ticks> start(jobs.size());
+    double next = 1e300;
+    for (std::size_t i : order) {
+        next = std::min(next, static_cast<double>(jobs[i].deadline + plan.delay)) - jobs[i].packets * ticksPerPacket;
+        start[i] = static_cast<Ticks>(next);
+        if (!jobs[i].picture) // while sound waits, pictures use the time
+            start[i] = jobs[i].deadline + plan.delay - static_cast<Ticks>(3 * jobs[i].packets * ticksPerPacket);
+    }
+    // Not all frames are there when it is their turn in this order. Where it does not work out, the
+    // pictures in the time before must not wait, and if that does not help the sound: it is much less,
+    // and its buffer is small.
+    constexpr Ticks kInTime = 5 * kMillisecond, kBefore = 30 * kMillisecond;
+    for (std::size_t i = 0; i < jobs.size(); ++i)
+        jobs[i].id = i;
+    std::vector<char> waits(jobs.size(), 1);
+    Ticks reach = kSecond / 2;
+    for (int pass = 0; pass < 12; ++pass) {
+        const bool sound = pass >= 6;
+        reach = pass == 6 ? kSecond / 2 : reach * 2;
+        std::vector<Job> held = jobs;
+        for (Job &j : held)
+            if (waits[j.id])
+                j.release = std::max(j.release, std::min(j.release + j.early, start[j.id] - kBefore));
+        std::sort(held.begin(), held.end(), [](const Job &x, const Job &y) { return x.release < y.release; });
+        std::vector<Ticks> late;
+        latest(held, ticksPerPacket, plan.delay - kInTime, &late);
+        if (late.empty())
+            break;
+        for (Ticks deadline : late) { // in the order of their release, as in 'jobs'
+            const Ticks to = deadline + plan.delay;
+            auto at = std::lower_bound(jobs.begin(), jobs.end(), to - reach, [](const Job &j, Ticks t) { return j.release < t; });
+            for (; at != jobs.end() && at->release <= to; ++at)
+                if (sound || at->picture)
+                    waits[at->id] = 0;
+        }
+        if (pass == 11)
+            std::fill(waits.begin(), waits.end(), 0);
+    }
+    for (const Job &j : jobs)
+        if (j.lead)
+            *j.lead = waits[j.id] ? j.deadline + plan.delay - start[j.id] + kBefore : INT64_MAX / 4;
+}
+
+// For a section of this size, with its pointer
+std::size_t packetsOf(std::size_t section) { return (section + 1 + 183) / 184; }
 
 // False when the clips cannot be sent endlessly at the given rate
 bool findRate(TimelinePlan &plan, bool loop, std::string &error)
@@ -532,12 +722,23 @@ bool findRate(TimelinePlan &plan, bool loop, std::string &error)
     }
     if (jobs.empty())
         return true;
-    // Packets that the multiplexer adds
-    double added = 1000.0 / plan.mux.psiInterval + 2;
+    // Packets that the multiplexer adds, and those without a time of their own
+    const double tables = 1000.0 / plan.mux.psiInterval;
+    double added = tables + 2 + (plan.caDescriptors.empty() ? 0 : tables * static_cast<double>(packetsOf(plan.caDescriptors.size() + 12)));
     double source = 0;
     bool constant = plan.tracks.size() == 1;
     for (const TrackPlan &track : plan.tracks) {
-        added += 1000.0 / plan.mux.pcrInterval + 2 * 1000.0 / plan.mux.psiInterval;
+        double sections = 0, longest = 0;
+        for (const ClipPlan &clip : track.clips) {
+            double here = 0;
+            for (const StreamPlan &p : clip.streams)
+                if (p.begin >= p.end && p.byPosition && clip.file->duration > 0)
+                    here += static_cast<double>(p.stream->packets) / toSeconds(clip.file->duration);
+            sections = std::max(sections, here);
+            for (const PmtStep &step : clip.pmts)
+                longest = std::max(longest, static_cast<double>(packetsOf(buildPmt(step.pmt).size())));
+        }
+        added += 1000.0 / plan.mux.pcrInterval + (1 + longest) * tables + sections;
         for (const ClipPlan &clip : track.clips) {
             constant = constant && clip.file->programs.size() == 1 && clip.program->clockReport.constantRate;
             source = std::max(source, clip.file->bitrate);
@@ -554,9 +755,17 @@ bool findRate(TimelinePlan &plan, bool loop, std::string &error)
         packets += job.packets;
     const double span = std::max(static_cast<double>(jobs.back().end - jobs.front().release), 0.1 * second);
     const double average = (packets * second / span + added) * kPacketBits;
-    const double limit = std::max(0.2 * second, lateness(100 * average) + 0.05 * second);
+    // What is late has to be sent earlier, compared to its stamps, than in the file, and waits longer in
+    // the receiver. A constant rate of the file is worth that; a rate that is chosen here avoids it.
+    const double least = lateness(100 * average) + 0.05 * second, limit = std::max(0.2 * second, least), wanted = std::max(0.0, least);
     double rate = static_cast<double>(plan.mux.bitrate), late = 0;
     if (rate > 0) {
+        if (rate / kPacketBits <= added) { // nothing but these would ever be sent
+            char text[200];
+            std::snprintf(text, sizeof text, "%.3f Mbit/s is too low: tables and clocks alone need %.3f Mbit/s", rate / 1e6, added * kPacketBits / 1e6);
+            error = text;
+            return false;
+        }
         if (loop && rate < average - 5 * kPacketBits) { // more and more would be waiting
             char text[200];
             std::snprintf(text, sizeof text, "%.3f Mbit/s is too low: what is to be repeated has %.3f Mbit/s on average", rate / 1e6, average / 1e6);
@@ -568,13 +777,13 @@ bool findRate(TimelinePlan &plan, bool loop, std::string &error)
         rate = std::round(source); // the rate that the file had
     } else {
         double low = average, high = low * 1.05;
-        while ((late = lateness(high)) > limit && high < 40 * average) {
+        while ((late = lateness(high)) > wanted && high < 40 * average) {
             low = high;
             high *= 1.25;
         }
         for (int i = 0; i < 7; ++i) {
             double middle = (low + high) / 2, l = lateness(middle);
-            (l <= limit ? high : low) = middle;
+            (l <= wanted ? high : low) = middle;
         }
         rate = std::ceil(high * (plan.mux.constantRate ? 1.01 : 1.25) / 10000) * 10000;
         late = lateness(rate);
@@ -588,6 +797,7 @@ bool findRate(TimelinePlan &plan, bool loop, std::string &error)
         plan.warnings.push_back(text);
         plan.delay = plan.mux.maxDelay;
     }
+    findLeads(plan, loop, second / (static_cast<double>(plan.bitrate) / kPacketBits - added));
     return true;
 }
 
@@ -623,6 +833,7 @@ TimelinePlanPtr planTimeline(const Timeline &timeline, bool loop, std::string &e
     plan->mux.psiInterval = std::clamp(plan->mux.psiInterval, 20, 1000);
     PidAllocator pids;
     std::set<int> numbers;
+    std::map<const FileIndex *, const Track *> entitlements; // the EMMs of a file are needed only once
     for (const Track &track : timeline.tracks) {
         if (track.clips.empty())
             continue;
@@ -630,12 +841,22 @@ TimelinePlanPtr planTimeline(const Timeline &timeline, bool loop, std::string &e
         AudioRest rest;
         for (const Clip &clip : track.clips) {
             ClipPlan c;
-            if (!ClipPlanner(clip, c, rest).run(error))
+            const bool first = clip.file && entitlements.emplace(clip.file.get(), &track).first->second == &track;
+            if (!ClipPlanner(clip, c, rest, first).run(error))
                 return nullptr;
+            t.encrypted = t.encrypted || c.encrypted;
             t.duration += c.duration();
             t.clips.push_back(std::move(c));
         }
         const ProgramInfo &first = *t.clips.front().program;
+        if (t.encrypted) {
+            const std::string name = "Program " + std::to_string(first.number) + " is encrypted, so its time stamps cannot be changed";
+            if (loop || t.clips.size() > 1) {
+                error = name + ". It can be cut or merged with others, but not joined or repeated; \"Keep packets\" can do that, with a jump of the clock that the stream announces";
+                return nullptr;
+            }
+            plan->warnings.push_back(name + ": it keeps the ones of the file, and sound and picture can end up to a second apart");
+        }
         t.programNumber = track.programNumber > 0 ? track.programNumber : first.number;
         while (!numbers.insert(t.programNumber).second)
             t.programNumber = t.programNumber % 65535 + 1;
@@ -653,8 +874,14 @@ TimelinePlanPtr planTimeline(const Timeline &timeline, bool loop, std::string &e
         plan->duration = std::max(plan->duration, t.duration);
         plan->lead = std::max(plan->lead, t.clips.front().start - t.clips.front().firstRelease);
     }
+    collectCa(*plan);
     if (!findRate(*plan, loop, error))
         return nullptr;
+    for (TrackPlan &t : plan->tracks)
+        if (t.encrypted) { // so that the stamps are the ones of the file
+            const ClipPlan &clip = t.clips.front();
+            t.clockOffset = clip.program->clock.baseAt(clip.firstPacket) - (plan->lead - clip.start) - plan->delay - plan->mux.startPcr;
+        }
     if (plan->bitrate <= 0) {
         error = "The clips have no time stamps";
         return nullptr;

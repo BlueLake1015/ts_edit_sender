@@ -52,10 +52,17 @@ const char *codecName(Codec codec)
     case Codec::Smpte302: return "SMPTE 302M";
     case Codec::DvbSubtitle: return "DVB subtitles";
     case Codec::Teletext: return "Teletext";
+    case Codec::TimedText: return "MPEG-4 timed text";
     case Codec::PgsSubtitle: return "PGS subtitles";
     case Codec::Scte35: return "SCTE-35";
     case Codec::Id3: return "ID3 metadata";
     case Codec::Klv: return "KLV metadata";
+    case Codec::Temi: return "Timeline and external media (TEMI)";
+    case Codec::Mpeg4Sl: return "MPEG-4 systems (SL)";
+    case Codec::Ipmp: return "IPMP";
+    case Codec::Auxiliary: return "Auxiliary data";
+    case Codec::Ecm: return "ECM";
+    case Codec::Emm: return "EMM";
     case Codec::PrivateSections: return "Private sections";
     case Codec::PrivateData: return "Private data";
     case Codec::Unknown: break;
@@ -74,7 +81,7 @@ StreamKind codecKind(Codec codec)
     return StreamKind::Data;
 }
 
-bool codecUsesSections(Codec codec) { return codec == Codec::Scte35 || codec == Codec::PrivateSections; }
+bool codecUsesSections(Codec codec) { return codec == Codec::Scte35 || codec == Codec::PrivateSections || codec == Codec::Ecm || codec == Codec::Emm; }
 
 bool codecIsLayer(Codec codec) { return codec >= Codec::Mpeg2View && codec <= Codec::AuxVideo; }
 
@@ -94,9 +101,13 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
     case 0x03:
     case 0x04: return Codec::MpegAudio;
     case 0x05: return Codec::PrivateSections;
+    case 0x08: // DSM-CC, H.222.1 and auxiliary data, which can be in PES packets
+    case 0x09:
+    case 0x0E: return Codec::Auxiliary;
     case 0x0F: return Codec::AacAdts;
     case 0x10: return Codec::Mpeg4Video;
     case 0x11: return Codec::AacLatm;
+    case 0x12: return Codec::Mpeg4Sl;
     case 0x13: // MPEG-4 systems, DSM-CC and metadata in sections
     case 0x14:
     case 0x16:
@@ -104,8 +115,11 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
     case 0x18:
     case 0x19: return Codec::PrivateSections;
     case 0x15: return registration(descriptors, "KLVA") ? Codec::Klv : Codec::Id3;
+    case 0x1A:
+    case 0x7F: return Codec::Ipmp;
     case 0x1B: return Codec::H264;
     case 0x1C: return Codec::Mpeg4Audio;
+    case 0x1D: return Codec::TimedText;
     case 0x1E: return Codec::AuxVideo;
     case 0x1F: return Codec::H264Svc;
     case 0x20: return Codec::H264Mvc;
@@ -115,6 +129,7 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
     case 0x24: return Codec::Hevc;
     case 0x25: return Codec::HevcTemporal;
     case 0x26: return Codec::H264Mvcd;
+    case 0x27: return Codec::Temi;
     case 0x28:
     case 0x29:
     case 0x2A:
@@ -157,7 +172,7 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
     default: break;
     }
     if (type != 0x06 && type < 0x80)
-        return type >= 0x07 && type <= 0x0E ? Codec::PrivateSections : Codec::Unknown;
+        return type >= 0x07 && type <= 0x0D ? Codec::PrivateSections : Codec::Unknown;
     Codec codec = Codec::PrivateData;
     forEachDescriptor(descriptors, [&](int tag, const std::uint8_t *p, std::size_t n) {
         switch (tag) {
@@ -343,7 +358,7 @@ bool VideoParser::parseH264(const std::uint8_t *d, std::size_t size, PictureInfo
             if (!complete && n < kSliceHeader)
                 return false;
             BitReader b(d + at + 1, std::min(n, kSliceHeader) - 1);
-            b.ue();
+            info.continues = b.ue() != 0;
             unsigned slice = b.ue() % 5;
             info.type = slice == 2 || slice == 4 ? 'I' : slice == 1 ? 'B' : 'P';
             int pps = static_cast<int>(b.ue());
@@ -420,13 +435,15 @@ namespace {
 // profile_tier_level()
 void hevcProfile(BitReader &b, int subLayers, VideoFormat *f)
 {
-    b.skip(3);
+    b.skip(2);
+    const bool highTier = b.flag();
     int profile = static_cast<int>(b.bits(5));
     b.skip(32 + 4 + 43 + 1);
     int level = static_cast<int>(b.bits(8));
     if (f) {
         f->profile = profile == 1 ? "Main" : profile == 2 ? "Main 10" : profile == 3 ? "Main Still" : profile == 4 ? "RExt" : "";
         f->level = levelText(level / 30, level % 30 / 3);
+        f->highTier = highTier;
     }
     bool profilePresent[8] = {}, levelPresent[8] = {};
     for (int i = 0; i < subLayers; ++i) {
@@ -583,6 +600,7 @@ bool VideoParser::parseHevc(const std::uint8_t *d, std::size_t size, PictureInfo
             info.leadDecodable = type == 6 || type == 7;
             BitReader b(d + at + 2, std::min(n, kSliceHeader) - 2);
             bool firstSlice = b.flag();
+            info.continues = !firstSlice;
             if (irap)
                 b.flag();
             auto p = m_pps.find(static_cast<int>(b.ue()));

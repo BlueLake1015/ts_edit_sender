@@ -1,10 +1,12 @@
 // Changes the times inside PES packets and adaptation fields
 #pragma once
 
+#include "tscore/TsIndex.h"
 #include "tscore/TsPacket.h"
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace tse {
 
@@ -93,6 +95,106 @@ inline void dropTimeWindow(std::uint8_t *p)
         at += 1 + p[at];
     if (at + 4 <= end && (p[at + 1] & 0x80))
         p[at + 2] = static_cast<std::uint8_t>(p[at + 2] & 0x7F);
+}
+
+// Takes bytes out of the adaptation field; stuffing at its end replaces them
+inline void cutAdaptation(std::uint8_t *p, int at, int count)
+{
+    const int end = std::min(5 + p[4], kPacketSize);
+    if (at + count > end)
+        return;
+    std::memmove(p + at, p + at + count, static_cast<std::size_t>(end - at - count));
+    std::memset(p + end - count, 0xFF, static_cast<std::size_t>(count));
+}
+
+// Where splice_countdown is, the number of packets of the PID up to a splicing point. 0: there is none.
+inline int countdownAt(const std::uint8_t *p)
+{
+    if (!packetHasAdaptation(p) || p[4] < 2 || !(p[5] & 0x04))
+        return 0;
+    const int at = 6 + (p[5] & 0x10 ? 6 : 0) + (p[5] & 0x08 ? 6 : 0);
+    return at < std::min(5 + p[4], kPacketSize) ? at : 0;
+}
+
+// Says no longer that a splicing point is near. DTS_next_AU goes with it.
+inline void dropCountdown(std::uint8_t *p)
+{
+    const int count = countdownAt(p);
+    if (!count)
+        return;
+    const int end = std::min(5 + p[4], kPacketSize);
+    int at = count + 1;
+    if ((p[5] & 0x02) && at < end)
+        at += 1 + p[at];
+    if ((p[5] & 0x01) && at + 2 <= end && (p[at + 1] & 0x20) && p[at] >= 6) {
+        const int more = p[at + 1];
+        cutAdaptation(p, at + 2 + (more & 0x80 ? 2 : 0) + (more & 0x40 ? 3 : 0), 5);
+        p[at] = static_cast<std::uint8_t>(p[at] - 5);
+        p[at + 1] = static_cast<std::uint8_t>(more & ~0x20);
+    }
+    cutAdaptation(p, count, 1);
+    p[5] = static_cast<std::uint8_t>(p[5] & ~0x04);
+}
+
+enum class Splicing {
+    Same,    // the splicing point is as far away as before
+    Changed, // the packets up to it are not all there any more, or there are more of them
+    Unknown  // the count does not lead to the start of a PES packet, in the file already
+};
+
+// Follows splice_countdown through the PES packets [begin, end). The packet that has it is number
+// 'position' of 'unit'; plain(k) tells whether all packets of PES packet k go on, and no others.
+template <typename Plain>
+Splicing followCountdown(const std::vector<PesUnit> &units, std::size_t unit, std::int64_t position, int count, std::size_t begin, std::size_t end, Plain plain)
+{
+    if (unit >= end || !plain(unit))
+        return Splicing::Changed;
+    std::int64_t left = count >= 0 ? count - (std::int64_t{units[unit].packets} - 1 - position) : -std::int64_t{count} - 1 - position;
+    while (left > 0) {
+        if (count >= 0 ? ++unit >= end : unit-- <= begin)
+            return Splicing::Changed;
+        if (!plain(unit))
+            return Splicing::Changed;
+        left -= units[unit].packets;
+    }
+    return left == 0 ? Splicing::Same : Splicing::Unknown;
+}
+
+// The packet that begins a PES packet without stamps, with them. Often there are two then.
+// None if the header cannot be changed.
+inline std::vector<Packet> withStamps(const std::uint8_t *p, const PesUnit &u, std::int64_t pts, std::int64_t dts)
+{
+    std::vector<Packet> packets;
+    const int off = packetPayloadOffset(p);
+    const std::size_t size = static_cast<std::size_t>(kPacketSize - off);
+    if (u.headerSize < 9 || size < u.headerSize || (p[off + 6] & 0xC0) != 0x80 || (p[off + 7] & 0xC0))
+        return packets;
+    const bool both = pts != dts, video = p[off + 3] >= 0xE0 && p[off + 3] <= 0xEF;
+    const std::size_t more = both ? 10 : 5;
+    if (p[off + 8] + more > 255)
+        return packets;
+    std::vector<std::uint8_t> data(p + off, p + off + 9);
+    data[7] = static_cast<std::uint8_t>(data[7] | (both ? 0xC0 : 0x80));
+    data[8] = static_cast<std::uint8_t>(data[8] + more);
+    if (const std::size_t length = static_cast<std::size_t>((data[4] << 8) | data[5])) {
+        std::size_t longer = length + more;
+        if (longer > 0xFFFF) { // only video may leave the length open
+            if (!video)
+                return packets;
+            longer = 0;
+        }
+        data[4] = static_cast<std::uint8_t>(longer >> 8);
+        data[5] = static_cast<std::uint8_t>(longer);
+    }
+    data.resize(9 + more);
+    writeStamp(data.data() + 9, both ? 3 : 2, pts);
+    if (both)
+        writeStamp(data.data() + 14, 1, dts);
+    data.insert(data.end(), p + off + 9, p + kPacketSize);
+    packetizePayload(packetPid(p), data.data(), data.size(), adaptationFields(p), packets);
+    for (Packet &packet : packets)
+        packet[1] = static_cast<std::uint8_t>(packet[1] | (p[1] & 0x20)); // transport_priority
+    return packets;
 }
 
 // Replaces the stamps of one PES packet while its transport packets pass by

@@ -286,9 +286,14 @@ void Monitor::setPosition(Ticks position)
         m_picture->setInfo({});
     } else {
         const tse::PesUnit &u = s->units[static_cast<std::size_t>(best)];
-        m_picture->setInfo(tr("%1%2   PTS %3   %4 bytes").arg(QChar::fromLatin1(u.type), u.randomAccess() ? tr("  key frame") : QString())
+        if (u.sealed())
+            m_picture->setInfo(tr("Encrypted   %1 bytes").arg(u.size));
+        else
+            m_picture->setInfo(tr("%1%2   PTS %3   %4 bytes").arg(QChar::fromLatin1(u.type), u.randomAccess() ? tr("  key frame") : QString())
                                .arg(tse::toPts(u.pts + p->clock.baseAt(u.packet))).arg(u.size));
-        if (FramePreview::available())
+        if (u.sealed())
+            m_picture->setMessage(tr("%1\n\nEncrypted: the pictures cannot be shown. Times are the ones of arrival.").arg(qs(m_source.file->name())));
+        else if (FramePreview::available())
             m_preview.request(m_source.file, m_source.program, static_cast<std::size_t>(best));
         else
             m_picture->setMessage(tr("%1\n\nBuilt without FFmpeg: positions and key frames can be used, but no pictures are shown.").arg(qs(m_source.file->name())));

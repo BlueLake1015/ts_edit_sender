@@ -46,6 +46,7 @@
     <ClInclude Include="..\core\include\tscore\TsReader.h" />
     <ClInclude Include="..\core\src\BitReader.h" />
     <ClInclude Include="..\core\src\PesTools.h" />
+    <ClInclude Include="..\core\src\ReceiverModel.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\core\src\Clock.cpp" />

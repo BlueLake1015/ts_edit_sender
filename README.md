@@ -24,7 +24,8 @@ side into one stream.
 | End of a clip | Before a key frame, or with **End with any picture** at any picture. Up to a few pictures more can stay then, because others need them. |
 | Sound | Cut to single frames, so that a join is exact to half a frame (about 10 ms) and does not add up over many joins. For AAC, MPEG audio, AC-3 and E-AC-3; other codecs are cut at PES packets, see [Codecs](#codecs). |
 | Different codecs | Get a PID of their own when they change. Not every receiver follows that; the program says so. |
-| Tables | PAT, PMT and SDT are written anew. EIT, NIT and TDT are left out. |
+| Tables | PAT, PMT and SDT are written anew, and the CAT for encrypted programs. EIT, NIT and TDT are left out. Where the PMT changes within a recording, it changes in the output too. |
+| Encrypted programs | Can be cut and merged, but not joined or repeated: their time stamps cannot be read or changed. CAT, ECM and EMM come along. |
 | SCTE-35 | `pts_adjustment` is corrected with the time stamps. |
 
 Keys: Left/Right one picture, Page Up/Page Down one key frame, S split, Delete remove,
@@ -53,7 +54,8 @@ always carry packets of 188 bytes, as RFC 2250 asks for.
 
 ## Codecs
 
-All stream types of H.222.0 / ISO/IEC 13818-1 are recognised, and the usual ones from outside it.
+All stream types of H.222.0 / ISO/IEC 13818-1 (up to 0x36, and 0x7F) are recognised, and the usual ones
+from outside it. Timed text, TEMI, IPMP and MPEG-4 systems data are passed on with their time stamps.
 Nothing is decoded for editing and sending; only the headers are read.
 
 | Video | Key frames, picture size | Picture in the editor |
@@ -84,7 +86,7 @@ Each channel sends one or more files, or the timeline of the editor directly.
 | Mode | Packets | PCR, PTS, DTS | When a file ends or repeats |
 |---|---|---|---|
 | Rebuild the multiplex | new | new | no gap at all |
-| Keep packets, continuous stamps | all stay, also EIT and other tables | go on | a gap of some milliseconds where sound and picture have different lengths |
+| Keep packets, continuous stamps | all stay, also EIT and other tables; a PCR or PTS is added where the standard wants one | go on; an encrypted program keeps its own, and the jump is announced | a gap of some milliseconds where sound and picture have different lengths |
 | Keep every bit | exactly the file | as in the file | the stamps jump |
 
 RTP follows RFC 2250: payload type 33, seven TS packets in a datagram (fewer in a pause of a VBR
@@ -101,7 +103,7 @@ stamps, CBR or VBR...** for a new file.
 
 | Bitrate | What is sent or written |
 |---|---|
-| As in the file | Every packet at its time in the file. Only with **Keep packets**; **Keep every bit** always does it. |
+| As in the file | Every packet at its time in the file. Only with **Keep packets**; **Keep every bit** always does it. If PCRs are more than 100 ms or PTS more than 700 ms apart, the missing ones are added, at a constant rate in place of null packets. |
 | CBR, automatic | Constant: the rate of the file if it is constant, else the lowest one at which every picture arrives in time and some room is left. Null packets fill the rest. |
 | CBR, fixed rate | Constant at a rate of your choice |
 | VBR | Variable: no null packets, each packet leaves when it is due |
@@ -110,9 +112,28 @@ stamps, CBR or VBR...** for a new file.
 The PCRs get the values for the new places of their packets, so they are exact. With **Keep
 packets** all other packets stay in their order, and PCRs are added where they would be more than
 40 ms apart. A rate that is too low is refused, with the lowest one that works. A timeline or
-**Rebuild** only warns about it, unless it is repeated endlessly at less than its average rate.
+**Rebuild** only warns about it, unless it is repeated endlessly at less than its average rate, or
+tables and clocks alone need more.
 
 The media list, the channels and the analysis show what a file or an output is.
+
+## The standard
+
+The output follows H.222.0 / ISO/IEC 13818-1 where the source does:
+
+- a PCR at least every 100 ms (40 ms when the multiplex is new), a PTS at least every 700 ms and at
+  the start of each clip
+- a new PMT version for each change, before the first packet that needs it
+- the receiver model: tables and sound are sent no faster than its 512-byte buffers run empty, and sound
+  and pictures do not wait longer than there is room for them. Pictures in time come first if a rate
+  is too low for both.
+- gaps in the counters that a source announces stay announced; `splice_countdown` stays only where it
+  still leads to the splicing point
+
+With **Keep packets** the order of the packets stays, and with it what the source does to the buffers of
+a receiver; at a rate that is only just enough, data waits longer there. Program streams (`.mpg`, `.vob`)
+are not supported. The tests check these rules with a checker of their own; that is no certificate, and
+the program has not been checked with a professional analyser.
 
 ## Clock recovery
 
@@ -129,7 +150,8 @@ work with these times.
   Missing ones are computed from the picture order (H.264, H.265, MPEG-2) and the frame rate, or
   from the number of audio frames.
 - **Output**: each PCR is the exact time of its packet at the output rate. Before writing, the
-  multiplexer is played through to find the lowest rate at which no picture is late.
+  multiplexer is played through to find the lowest rate at which no picture is late or has to be sent
+  earlier than in the file for that.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details and shows how to use `tscore` in
 another program.
