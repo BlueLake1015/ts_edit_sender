@@ -15,6 +15,10 @@ file ----> FileIndex (clock, ----> TimelinePlan (what is ----> PacketSource --->
 picture type, picture order. That is 64 bytes per picture or audio packet. `recoverClocks()`
 does the recovery again with other settings, without reading the file.
 
+`TsReader` hands out plain packets of 188 bytes, whatever is around them in the file, so nothing
+behind it knows about packet formats. `PacketFormat` has the parity of DVB and ATSC and the energy
+dispersal of DVB. `writeFile()` puts the bytes around the packets again.
+
 `ClockMap` turns the number of a packet into continuous time, starting at 0. PCR jumps split the
 file into segments; each has its own distance between time and PCR, so that nothing after this
 stage has to care about jumps or about the counter wrapping after 26.5 hours.
@@ -120,6 +124,12 @@ sender.start(tse::openTimeline(plan, 0), to, error); // 0: endless
 `tests/TestStream` makes streams whose frames carry numbers and has a demultiplexer of its own, so
 that the tests can say which frame is where without trusting the code they test. `ui_tests` works
 with the real windows; with a folder and files as arguments it saves pictures of the pages.
+
+## Other times in a stream
+
+`PesTools.h` moves ESCR and TREF in the PES header and `DTS_next_AU` in the adaptation field as far as
+PTS and DTS move. TREF follows the DTS, because a layer names the access unit of its video with it. OPCR
+is taken out, and the legal time window is marked as not valid when the multiplex changes.
 
 ## Limits
 

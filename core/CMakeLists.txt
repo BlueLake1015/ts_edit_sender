@@ -3,6 +3,7 @@ add_library(tscore STATIC
   include/tscore/Clock.h
   include/tscore/EsParser.h
   include/tscore/FileSource.h
+  include/tscore/PacketFormat.h
   include/tscore/PacketSource.h
   include/tscore/Psi.h
   include/tscore/Sender.h
@@ -17,6 +18,7 @@ add_library(tscore STATIC
   src/VideoHeaders.cpp
   src/FileRate.cpp
   src/FileSource.cpp
+  src/PacketFormat.cpp
   src/PacketSource.cpp
   src/PesTools.h
   src/Psi.cpp

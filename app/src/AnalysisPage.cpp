@@ -141,7 +141,7 @@ void AnalysisPage::refresh()
     m_index = item->index;
     m_clock->setCurrentIndex(m_clock->findData(static_cast<int>(item->options.clock)));
     m_insert->setCurrentIndex(m_insert->findData(static_cast<int>(item->options.insert)));
-    m_title->setText(tr("%1    %2 MB, %3, %4, %5 byte packets").arg(m_path).arg(static_cast<double>(m_index->bytes) / 1e6, 0, 'f', 1).arg(timeText(m_index->duration), rateText(m_index->bitrate)).arg(m_index->packetSize));
+    m_title->setText(tr("%1    %2 MB, %3, %4, %5 byte packets").arg(m_path).arg(static_cast<double>(m_index->bytes) / 1e6, 0, 'f', 1).arg(timeText(m_index->duration), rateText(m_index->bitrate)).arg(m_index->format.size));
     const int before = m_program->currentIndex();
     m_program->clear();
     for (const tse::ProgramInfo &p : m_index->programs)
@@ -181,6 +181,10 @@ void AnalysisPage::showProgram()
     if (m_index->nullPackets)
         facts += tr("%1 % null packets, %2 without them. ").arg(100.0 * static_cast<double>(m_index->nullPackets) / static_cast<double>(m_index->packets), 0, 'f', 1).arg(rateText(m_index->payloadRate()));
     facts += tr("%1 jumps, %2 single wrong PCRs. ").arg(c.discontinuities).arg(c.outliers);
+    if (m_index->format.parity)
+        facts += tr("Reed-Solomon parity: %1 bytes repaired, %2 packets have too many errors. ").arg(m_index->repairedBytes).arg(m_index->brokenPackets);
+    if (m_index->format.inverted)
+        facts += tr("As sent by DVB, with inverted sync bytes. ");
     if (m_index->skippedBytes || m_index->errorPackets)
         facts += tr("%1 bytes without synchronisation, %2 packets marked as damaged.").arg(m_index->skippedBytes).arg(m_index->errorPackets);
     m_facts->setText(facts);

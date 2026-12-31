@@ -64,7 +64,7 @@ public:
     bool open(std::string &error)
     {
         const FileIndex &f = *m_plan.file;
-        if (!m_reader.open(f.path, f.packetSize, f.runs, error))
+        if (!m_reader.open(f.path, f.format, f.runs, error))
             return false;
         m_reader.seek(m_plan.firstPacket);
         advance();
@@ -95,6 +95,7 @@ private:
         bool closed = false;
         int cc = -1;
         Ticks deadline = 0;
+        std::int64_t moved = 0; // the stamps of the current unit, 90 kHz
         PesPatcher patcher;
     };
 
@@ -167,6 +168,9 @@ private:
         add(pids, s, copy, m_release + s.plan->delay);
     }
 
+    // How far the clock has moved from the file to the output, 90 kHz
+    std::int64_t clockMoved(Ticks delay) const { return toPts(m_stampShift + delay - m_plan.program->clock.baseAt(m_number)); }
+
     // SCTE-35 has a field for exactly this: what restamping has added to the stamps
     void adjustSplice(std::uint8_t *p, Ticks delay)
     {
@@ -181,8 +185,7 @@ private:
             return;
         std::uint8_t *a = p + at + 4;
         std::int64_t adjustment = (static_cast<std::int64_t>(a[0] & 1) << 32) | (std::int64_t{a[1]} << 24) | (a[2] << 16) | (a[3] << 8) | a[4];
-        const Ticks moved = m_stampShift + delay - m_plan.program->clock.baseAt(m_number);
-        adjustment = wrapped(adjustment + toPts(moved), kPtsWrap);
+        adjustment = wrapped(adjustment + clockMoved(delay), kPtsWrap);
         a[0] = static_cast<std::uint8_t>((a[0] & 0xFE) | (adjustment >> 32));
         for (int i = 1; i < 5; ++i)
             a[i] = static_cast<std::uint8_t>(adjustment >> (32 - 8 * i));
@@ -207,16 +210,25 @@ private:
             const PesUnit &u = units[s.unit];
             const Ticks decoding = s.plan->dts(s.unit);
             s.deadline = decoding != kNoTime ? decoding + stamps : release + 100 * kMillisecond;
+            const std::int64_t newPts = toPts(u.pts + stamps), newDts = toPts(decoding + stamps);
+            s.moved = u.rawPts >= 0 && u.pts != kNoTime ? newPts - u.rawPts : clockMoved(s.plan->delay);
+            const std::int64_t movedDts = u.rawDts >= 0 && decoding != kNoTime ? newDts - u.rawDts : s.moved;
             for (const StreamPlan::Rebuilt &r : s.plan->rebuilt)
                 if (r.unit == s.unit) {
                     rebuilt(pids, s, r, u);
                     s.keep = false;
                     return;
                 }
-            const std::int64_t pts = toPts(u.pts + stamps), dts = toPts(decoding + stamps);
-            if ((u.flags & PesUnit::InsertStamps) && insertStamps(pids, s, p, u, pts, dts))
+            moveSpliceTime(copy.data(), s.moved);
+            dropTimeWindow(copy.data());
+            const int start = packetPayloadOffset(copy.data());
+            movePesClocks(copy.data() + start, static_cast<std::size_t>(kPacketSize - start), s.moved, movedDts);
+            if ((u.flags & PesUnit::InsertStamps) && insertStamps(pids, s, copy.data(), u, newPts, newDts))
                 return;
-            s.patcher.begin(u.rawPts >= 0 && u.pts != kNoTime, pts, u.rawDts >= 0, dts);
+            s.patcher.begin(u.rawPts >= 0 && u.pts != kNoTime, newPts, u.rawDts >= 0, newDts);
+        } else {
+            moveSpliceTime(copy.data(), s.moved);
+            dropTimeWindow(copy.data());
         }
         if (!s.keep)
             return;
@@ -229,6 +241,7 @@ private:
     {
         std::vector<std::uint8_t> data = r.data;
         const std::int64_t pts = toPts(r.pts + m_stampShift + s.plan->delay);
+        movePesClocks(data.data(), data.size(), s.moved, s.moved);
         s.patcher.begin(true, pts, u.rawDts >= 0, pts);
         s.patcher.apply(data.data(), data.size());
         s.deadline = r.pts + m_stampShift + s.plan->delay;

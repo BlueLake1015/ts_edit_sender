@@ -225,10 +225,12 @@ static void rates()
     options.rate = tse::RateMode::Variable;
     const QString out = folder.filePath("vbr.ts");
     closeWhenDone();
-    CHECK(w.restampTo(file, out, options));
+    CHECK(w.restampTo(file, out, options, 204));
     std::string error;
     const tse::FileIndexPtr result = tse::scanFile(out.toStdString(), {}, error);
     CHECK(result && result->nullPackets == 0 && !result->master()->clockReport.constantRate);
+    CHECK(result && result->format.size == 204 && result->format.parity && result->brokenPackets == 0);
+    CHECK(WriteDialog::packetSizeOf("M2TS, 192 byte packets (*.m2ts)") == 192 && WriteDialog::packetSizeOf("ATSC: 208 (*.ts)") == 208 && WriteDialog::packetSizeOf({}) == 188);
     w.document().setSaved();
 }
 

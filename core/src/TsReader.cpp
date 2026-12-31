@@ -64,7 +64,9 @@ bool TsReader::openHandle(const std::string &path, std::string &error)
     m_buffer.resize(kBuffer);
     m_pos = m_end = 0;
     m_bufferOffset = 0;
-    m_packet = m_skipped = 0;
+    m_packet = m_skipped = m_repaired = m_broken = 0;
+    m_format = PacketFormat{};
+    m_phase = 0;
     m_eof = m_failed = false;
     m_runs.clear();
     return true;
@@ -83,12 +85,12 @@ bool TsReader::open(const std::string &path, std::string &error)
     return true;
 }
 
-bool TsReader::open(const std::string &path, int packetSize, const std::vector<SyncRun> &runs, std::string &error)
+bool TsReader::open(const std::string &path, const PacketFormat &format, const std::vector<SyncRun> &runs, std::string &error)
 {
     if (!openHandle(path, error))
         return false;
     m_recordRuns = false;
-    m_size = packetSize;
+    m_format = format;
     m_runs = runs;
     if (runs.empty() || !seek(0)) {
         error = "Cannot read " + path;
@@ -128,7 +130,7 @@ bool TsReader::detect()
     std::size_t bestStart = 0;
     int bestSize = 0;
     std::size_t bestCount = 0;
-    for (int size : {188, 192, 204}) {
+    for (int size : {188, 192, 204, 208}) {
         for (std::size_t start = 0; start < limit; ++start) {
             if (m_buffer[start] != 0x47)
                 continue;
@@ -145,42 +147,125 @@ bool TsReader::detect()
                 break;
         }
     }
+    m_format.inverted = bestCount < 64 && detectInverted(limit, bestStart, bestSize, bestCount);
     // Short files may have only a few packets
     if (bestCount < 5 && !(bestCount >= 1 && bestStart == 0 && m_end <= bestCount * static_cast<std::size_t>(bestSize)))
         return false;
-    m_size = bestSize;
+    m_format.size = bestSize;
     m_pos = bestStart;
     m_skipped = bestStart > 4 ? bestStart : 0;
-    m_runs.push_back({0, bestStart});
+    m_phase = phaseAt(m_pos);
+    m_runs.push_back({0, bestStart, m_phase});
+    examine();
     return true;
+}
+
+// DVB as it is sent: B8 and seven times 47 at the start of the packets
+bool TsReader::detectInverted(std::size_t limit, std::size_t &start, int &size, std::size_t &count)
+{
+    bool found = false;
+    for (int s : {188, 204}) {
+        const std::size_t step = static_cast<std::size_t>(s);
+        for (std::size_t at = 0; at < limit; ++at) {
+            if (m_buffer[at] != 0xB8)
+                continue;
+            std::size_t n = 0;
+            for (std::size_t i = at; i < m_end && n < 64 && m_buffer[i] == (n % 8 ? 0x47 : 0xB8); i += step)
+                ++n;
+            if (n > count && n > 8) {
+                count = n;
+                size = s;
+                start = at;
+                for (int k = 0; k < 7 && start >= step && m_buffer[start - step] == 0x47; ++k)
+                    start -= step;
+                found = true;
+            }
+            if (n >= 64)
+                break;
+        }
+    }
+    return found;
+}
+
+// Position in the group of eight packets
+int TsReader::phaseAt(std::size_t at)
+{
+    if (!m_format.inverted)
+        return 0;
+    for (int k = 0; k < 8; ++k)
+        if (const std::size_t i = at + static_cast<std::size_t>(k * m_format.size); i < m_end && m_buffer[i] == 0xB8)
+            return (8 - k) % 8;
+    return 0;
+}
+
+// Are the bytes behind the packets their parity, and is the data randomized? The first packets tell.
+void TsReader::examine()
+{
+    int all = 0, fitting = 0, plain = 0, mixed = 0;
+    for (std::size_t at = m_pos; at + static_cast<std::size_t>(m_format.size) <= m_end && all < 64; at += static_cast<std::size_t>(m_format.size)) {
+        ++all;
+        if (m_format.size > 192)
+            fitting += parityFits(m_buffer.data() + at, m_format.size);
+        if (!m_format.inverted)
+            continue;
+        auto likely = [](const std::uint8_t *p) { return !packetError(p) && !packetScrambling(p) && (p[3] & 0x30); };
+        Packet p;
+        std::copy_n(m_buffer.data() + at, kPacketSize, p.begin());
+        plain += likely(p.data());
+        randomizePacket(p.data(), (m_phase + all - 1) % 8);
+        mixed += likely(p.data());
+    }
+    m_format.parity = fitting * 2 > all;
+    m_format.randomized = mixed > plain;
+}
+
+// The packet as it was before it was sent
+const std::uint8_t *TsReader::restored(const std::uint8_t *packet, bool whole)
+{
+    const int phase = m_phase;
+    m_phase = (m_phase + 1) % 8;
+    const bool repair = m_format.parity && whole && !parityFits(packet, m_format.size);
+    if (!repair && !m_format.inverted)
+        return packet;
+    std::copy_n(packet, repair ? m_format.size : kPacketSize, m_restored.begin());
+    if (repair) {
+        const int n = repairPacket(m_restored.data(), m_format.size);
+        if (n < 0)
+            ++m_broken;
+        else
+            m_repaired += static_cast<std::uint64_t>(n);
+    }
+    if (m_format.randomized)
+        randomizePacket(m_restored.data(), phase);
+    m_restored[0] = 0x47;
+    return m_restored.data();
 }
 
 // Moves to the next place where at least three packets follow each other
 bool TsReader::resync()
 {
-    const std::size_t size = static_cast<std::size_t>(m_size);
+    const std::size_t size = static_cast<std::size_t>(m_format.size);
     std::uint64_t from = m_bufferOffset + m_pos;
     while (true) {
         fill(4 * size);
         if (m_end - m_pos < static_cast<std::size_t>(kPacketSize))
             return false;
-        const void *hit = std::memchr(m_buffer.data() + m_pos, 0x47, m_end - m_pos);
-        if (!hit) {
-            m_pos = m_end;
+        while (m_pos < m_end && !synced(m_pos))
+            ++m_pos;
+        if (m_pos == m_end)
             continue;
-        }
-        m_pos = static_cast<std::size_t>(static_cast<const std::uint8_t *>(hit) - m_buffer.data());
-        fill(3 * size);
+        fill(m_format.inverted ? 8 * size : 3 * size);
         if (m_end - m_pos < static_cast<std::size_t>(kPacketSize))
             return false;
         bool good = true;
         for (std::size_t k = 1; k < 3 && good; ++k)
-            good = m_pos + k * size >= m_end || m_buffer[m_pos + k * size] == 0x47;
+            good = m_pos + k * size >= m_end || synced(m_pos + k * size);
         if (good) {
             std::uint64_t at = m_bufferOffset + m_pos;
             m_skipped += at - from;
+            m_phase = phaseAt(m_pos);
             if (m_recordRuns)
-                m_runs.push_back({m_packet, at});
+                m_runs.push_back({m_packet, at, m_phase});
             return true;
         }
         ++m_pos;
@@ -191,23 +276,24 @@ const std::uint8_t *TsReader::next()
 {
     if (!m_file)
         return nullptr;
-    const std::size_t step = static_cast<std::size_t>(m_size);
+    const std::size_t step = static_cast<std::size_t>(m_format.size);
     fill(step); // the last packet of a file may lack the bytes between the packets
     if (m_end - m_pos < static_cast<std::size_t>(kPacketSize))
         return nullptr;
-    if (m_buffer[m_pos] != 0x47) {
-        if (!resync())
+    if (!synced(m_pos)) {
+        // With parity a wrong sync byte is repaired like any other, if the next packets are in place
+        fill(3 * step);
+        const bool inPlace = m_format.parity && m_format.size == 204 && m_end - m_pos >= 3 * step && synced(m_pos + step) && synced(m_pos + 2 * step);
+        if (!inPlace && !resync())
             return nullptr;
         fill(step);
     }
     // The data stays in place until the next call: fill() moves only then
     const std::uint8_t *p = m_buffer.data() + m_pos;
     ++m_packet;
-    if (m_end - m_pos >= step)
-        m_pos += step;
-    else
-        m_pos = m_end;
-    return p;
+    const bool whole = m_end - m_pos >= step;
+    m_pos = whole ? m_pos + step : m_end;
+    return m_format.parity || m_format.inverted ? restored(p, whole) : p;
 }
 
 bool TsReader::jump(std::uint64_t offset)
@@ -231,9 +317,10 @@ bool TsReader::seek(std::uint64_t packet)
         return false;
     auto run = std::upper_bound(m_runs.begin(), m_runs.end(), packet, [](std::uint64_t v, const SyncRun &r) { return v < r.packet; });
     --run;
-    if (!jump(run->offset + (packet - run->packet) * static_cast<std::uint64_t>(m_size)))
+    if (!jump(run->offset + (packet - run->packet) * static_cast<std::uint64_t>(m_format.size)))
         return false;
     m_packet = packet;
+    m_phase = static_cast<int>((static_cast<std::uint64_t>(run->phase) + packet - run->packet) % 8);
     return true;
 }
 

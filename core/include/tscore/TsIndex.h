@@ -106,10 +106,12 @@ struct FileIndex
 {
     std::string path;
     std::uint64_t bytes = 0;
-    int packetSize = 188;
+    PacketFormat format;
     std::vector<SyncRun> runs;
     std::uint64_t packets = 0;
     std::uint64_t skippedBytes = 0;
+    std::uint64_t repairedBytes = 0;  // with the parity of the file
+    std::uint64_t brokenPackets = 0;  // had too many errors for that
     std::uint64_t errorPackets = 0; // with transport_error_indicator
     int transportStreamId = 1;
     int patVersion = 0;

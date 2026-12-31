@@ -30,8 +30,26 @@ side into one stream.
 Keys: Left/Right one picture, Page Up/Page Down one key frame, S split, Delete remove,
 Ctrl+wheel zoom in the timeline. Edges and clips can be dragged with the mouse.
 
+Besides PCR, PTS and DTS, the rarer times move along: ESCR, TREF, `DTS_next_AU` and SCTE-35.
+
 **New time stamps, CBR or VBR...** in the menu of a file keeps all packets and tables and only writes PCR,
 PTS and DTS anew, from a start value of your choice.
+
+## Packet formats
+
+The standard has packets of 188 bytes; broadcast systems and discs add something around them. The
+format of a file is found automatically, and all of them can be edited and sent.
+
+| Bytes | From | Read | Written |
+|---|---|---|---|
+| 188 | H.222.0 / ISO/IEC 13818-1 | yes | yes |
+| 192 | M2TS, Blu-ray: time of arrival before each packet | yes | yes, with the time in the output |
+| 204 | DVB, ISDB: 16 bytes behind it | yes; if they are Reed-Solomon parity, up to 8 wrong bytes in a packet are repaired | yes, with parity |
+| 208 | ATSC: 20 bytes behind it | yes; up to 10 wrong bytes are repaired | yes, with parity |
+| 188 or 204, raw DVB | recorded before the receiver has undone it: inverted sync bytes, energy dispersal | yes | no |
+
+For a file the type in the save dialog decides, or `--packets 204` on the command line. RTP and UDP
+always carry packets of 188 bytes, as RFC 2250 asks for.
 
 ## Codecs
 
@@ -159,6 +177,7 @@ tstool merge out.ts first.ts second.ts          # as two programs
 tstool restamp in.ts out.ts --start 10:00:00
 tstool restamp vbr.ts cbr.ts --cbr --bitrate 8000000
 tstool restamp cbr.ts vbr.ts --vbr
+tstool restamp in.ts out.ts --original --packets 204  # the same packets, with parity
 tstool send rtp://239.1.1.1:1234 a.ts b.ts --loop
 tstool send rtp://239.1.1.1:1234 a.ts --cbr     # automatic rate
 ```

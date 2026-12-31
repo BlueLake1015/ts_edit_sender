@@ -508,14 +508,15 @@ bool MainWindow::isSource(const QString &path) const
 void MainWindow::chooseExport()
 {
     QSettings settings;
-    const QString path = QFileDialog::getSaveFileName(this, tr("Export timeline"), settings.value("exportFolder").toString(), tr("Transport stream (*.ts)"));
+    int packetSize = 188;
+    const QString path = WriteDialog::askForFile(this, tr("Export timeline"), settings.value("exportFolder").toString(), packetSize);
     if (path.isEmpty())
         return;
     settings.setValue("exportFolder", QFileInfo(path).absolutePath());
-    exportTo(QFileInfo(path).suffix().isEmpty() ? path + ".ts" : path);
+    exportTo(path, packetSize);
 }
 
-bool MainWindow::exportTo(const QString &path)
+bool MainWindow::exportTo(const QString &path, int packetSize)
 {
     if (isSource(path)) {
         QMessageBox::warning(this, tr("Export"), tr("%1 is one of the files of this project. Choose another name.").arg(path));
@@ -524,7 +525,7 @@ bool MainWindow::exportTo(const QString &path)
     WriteDialog dialog(path, [timeline = m_document.timeline()](std::string &error) -> std::unique_ptr<tse::PacketSource> {
         auto plan = tse::planTimeline(timeline, false, error);
         return plan ? tse::openTimeline(plan) : nullptr;
-    }, this);
+    }, packetSize, this);
     dialog.exec();
     if (dialog.result().ok)
         report(tr("Exported %1").arg(path));
@@ -568,12 +569,13 @@ void MainWindow::restamp(const QString &source)
         options.startPcr = tse::wrapped(start, tse::kPcrWrap);
     }
     const QFileInfo info(source);
-    const QString path = QFileDialog::getSaveFileName(this, tr("New time stamps"), info.dir().filePath(info.completeBaseName() + "_restamped.ts"), tr("Transport stream (*.ts)"));
+    int packetSize = 188;
+    const QString path = WriteDialog::askForFile(this, tr("New time stamps"), info.dir().filePath(info.completeBaseName() + "_restamped.ts"), packetSize);
     if (!path.isEmpty())
-        restampTo(source, path, options);
+        restampTo(source, path, options, packetSize);
 }
 
-bool MainWindow::restampTo(const QString &source, const QString &path, const tse::FileSourceOptions &options)
+bool MainWindow::restampTo(const QString &source, const QString &path, const tse::FileSourceOptions &options, int packetSize)
 {
     const MediaItem *item = m_library.find(source);
     if (!item || !item->index)
@@ -586,7 +588,7 @@ bool MainWindow::restampTo(const QString &source, const QString &path, const tse
         auto s = tse::openFiles({index}, options);
         error = s->error();
         return error.empty() ? std::move(s) : nullptr;
-    }, this);
+    }, packetSize, this);
     dialog.exec();
     if (dialog.result().ok)
         report(tr("Written %1").arg(path));

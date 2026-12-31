@@ -42,6 +42,8 @@ const char *const kUsage =
     "  --cbr  --vbr      constant with null packets, or variable without them. Without one of them,\n"
     "                    cut, join, merge and send --remux make CBR; restamp and send keep the rate\n"
     "  --bitrate BITS    of CBR, or the peak of VBR; else it is found automatically\n"
+    "Packets in the file that is written, for cut, join, merge and restamp:\n"
+    "  --packets N       188; 192: M2TS; 204: with the parity of DVB; 208: with the one of ATSC\n"
     "Options for cut, join, merge and send --remux:\n"
     "  --pcr-interval MS  --start T  --program N\n"
     "Options for send:\n"
@@ -55,7 +57,7 @@ struct Arguments
     MuxSettings mux;
     Ticks in = 0, out = kNoTime;
     std::int64_t start = -1;
-    int program = -1, loops = 1, ttl = 16;
+    int program = -1, loops = 1, ttl = 16, packets = 188;
     double seconds = 0;
     bool exact = false, units = false, original = false, remux = false;
     RateMode rate = RateMode::Source;
@@ -95,6 +97,7 @@ bool parse(const std::vector<std::string> &args, Arguments &a, std::string &erro
             else if (s == "--pcr-interval") a.mux.pcrInterval = std::atoi(v.c_str());
             else if (s == "--program") a.program = std::atoi(v.c_str());
             else if (s == "--loops") a.loops = std::atoi(v.c_str());
+            else if (s == "--packets") a.packets = std::atoi(v.c_str());
             else if (s == "--ttl") a.ttl = std::atoi(v.c_str());
             else if (s == "--seconds") a.seconds = std::atof(v.c_str());
             else if (s == "--interface") a.interfaceAddress = v;
@@ -107,6 +110,10 @@ bool parse(const std::vector<std::string> &args, Arguments &a, std::string &erro
                 return false;
             }
         }
+    }
+    if (!packetSizeKnown(a.packets)) {
+        error = "--packets can be 188, 192, 204 or 208";
+        return false;
     }
     a.mux.constantRate = a.rate != RateMode::Variable;
     if (a.mux.bitrate > 0 && a.rate == RateMode::Source)
@@ -129,7 +136,12 @@ int info(const Arguments &a)
     if (!f)
         return 1;
     std::printf("%s\n  %llu bytes, %d byte packets, %llu packets, %s, %.3f Mbit/s\n", f->name().c_str(), static_cast<unsigned long long>(f->bytes),
-                f->packetSize, static_cast<unsigned long long>(f->packets), formatTime(f->duration).c_str(), f->bitrate / 1e6);
+                f->format.size, static_cast<unsigned long long>(f->packets), formatTime(f->duration).c_str(), f->bitrate / 1e6);
+    if (f->format.inverted)
+        std::printf("  as sent by DVB: inverted sync bytes%s\n", f->format.randomized ? ", energy dispersal (removed)" : "");
+    if (f->format.parity)
+        std::printf("  Reed-Solomon parity: %llu bytes repaired, %llu packets have too many errors\n", static_cast<unsigned long long>(f->repairedBytes),
+                    static_cast<unsigned long long>(f->brokenPackets));
     if (f->nullPackets)
         std::printf("  %llu null packets, %.3f Mbit/s without them\n", static_cast<unsigned long long>(f->nullPackets), f->payloadRate() / 1e6);
     if (f->skippedBytes || f->errorPackets)
@@ -176,9 +188,9 @@ int info(const Arguments &a)
     return 0;
 }
 
-int finish(PacketSource &source, const std::string &path)
+int finish(PacketSource &source, const std::string &path, int packetSize)
 {
-    WriteResult r = writeFile(source, path, {}, &g_stop);
+    WriteResult r = writeFile(source, path, {}, &g_stop, packetSize);
     if (!r.ok) {
         std::fprintf(stderr, "%s\n", r.cancelled ? "Cancelled" : r.error.c_str());
         return 1;
@@ -271,7 +283,7 @@ int edit(const std::string &command, const Arguments &a)
     TimelinePlanPtr p = plan(t, a.loops != 1);
     if (!p)
         return 1;
-    return finish(*openTimeline(p, std::max(a.loops, 1)), target);
+    return finish(*openTimeline(p, std::max(a.loops, 1)), target, a.packets);
 }
 
 int send(const Arguments &a)
@@ -366,7 +378,7 @@ int run(std::vector<std::string> args)
             return 1;
         a.loops = std::max(a.loops, 1);
         auto source = keepPackets({f}, a);
-        return source ? finish(*source, a.files[1]) : 1;
+        return source ? finish(*source, a.files[1], a.packets) : 1;
     }
     std::fputs(kUsage, stderr);
     return 2;

@@ -157,6 +157,8 @@ private:
         std::size_t program = 0;
         std::size_t unit = 0;
         PesPatcher patcher;
+        std::int64_t moved = 0; // the stamps of the current unit, 90 kHz
+        bool known = false;     // else by the clock
     };
     struct Pid
     {
@@ -210,7 +212,7 @@ private:
     {
         m_file = file;
         const FileIndex &f = *m_files[file];
-        if (!m_reader.open(f.path, f.packetSize, f.runs, m_error))
+        if (!m_reader.open(f.path, f.format, f.runs, m_error))
             return false;
         if (m_reader.size() != f.bytes) {
             m_error = f.name() + " has changed since it was read";
@@ -313,6 +315,31 @@ private:
             }
         }
         removeOpcr(p);
+        if (!pid.elements.empty()) {
+            Element &e = pid.elements.front();
+            const ProgramInfo &program = f.programs[e.program];
+            const std::vector<PesUnit> &units = e.stream->units;
+            const Ticks shift = m_programs[e.program].shift;
+            if (packetUnitStart(p) && packetHasPayload(p)) {
+                while (e.unit < units.size() && units[e.unit].packet < n)
+                    ++e.unit;
+                e.patcher.stop();
+                e.known = false;
+                if (e.unit < units.size() && units[e.unit].packet == n && !packetScrambling(p)) {
+                    const PesUnit &u = units[e.unit];
+                    const std::int64_t pts = toPts(u.pts + shift), dts = toPts(u.dts + shift);
+                    e.known = u.pts != kNoTime && u.rawPts >= 0;
+                    e.moved = e.known ? pts - u.rawPts : toPts(shift - program.clock.baseAt(n));
+                    const int off = packetPayloadOffset(p);
+                    movePesClocks(p + off, static_cast<std::size_t>(kPacketSize - off), e.moved, u.rawDts >= 0 && u.dts != kNoTime ? dts - u.rawDts : e.moved);
+                    if (u.pts != kNoTime)
+                        e.patcher.begin(u.rawPts >= 0, pts, u.rawDts >= 0, dts);
+                }
+            }
+            moveSpliceTime(p, e.known ? e.moved : toPts(shift - program.clock.baseAt(n)));
+            if (m_options.rate != RateMode::Source)
+                dropTimeWindow(p);
+        }
         if (!packetHasPayload(p) || packetScrambling(p))
             return;
         if (pid.table && pid.versionAdd)
@@ -321,17 +348,6 @@ private:
         if (pid.elements.empty())
             return;
         Element &e = pid.elements.front();
-        const std::vector<PesUnit> &units = e.stream->units;
-        if (packetUnitStart(p)) {
-            while (e.unit < units.size() && units[e.unit].packet < n)
-                ++e.unit;
-            e.patcher.stop();
-            if (e.unit < units.size() && units[e.unit].packet == n && units[e.unit].pts != kNoTime) {
-                const PesUnit &u = units[e.unit];
-                const Ticks shift = m_programs[e.program].shift;
-                e.patcher.begin(u.rawPts >= 0, toPts(u.pts + shift), u.rawDts >= 0, toPts(u.dts + shift));
-            }
-        }
         e.patcher.apply(p + off, static_cast<std::size_t>(kPacketSize - off));
     }
 

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <random>
 #include <set>
 #include <thread>
@@ -300,7 +301,7 @@ static void testReader()
             out.insert(out.end(), p, p + 188);
         if (seeks) { // with what the first pass has found, at any place
             TsReader again;
-            CHECK(again.open(test::scratch("reader.ts"), r.packetSize(), r.runs(), error));
+            CHECK(again.open(test::scratch("reader.ts"), r.format(), r.runs(), error));
             for (std::uint64_t n : *seeks) {
                 const std::uint8_t *p = again.seek(n) ? again.next() : nullptr;
                 CHECK(p && std::memcmp(p, out.data() + n * 188, 188) == 0);
@@ -351,6 +352,247 @@ static void testReader()
     CHECK(!r.open(test::scratch("junk.ts"), error));
     CHECK(!r.open(test::scratch("missing.ts"), error));
     CHECK(!r.open(test::scratch(""), error));
+}
+
+static Bytes hex(const char *text)
+{
+    Bytes out;
+    for (; text[0] && text[1]; text += 2)
+        out.push_back(static_cast<std::uint8_t>(std::stoi(std::string(text, 2), nullptr, 16)));
+    return out;
+}
+
+// The packets with 'extra' bytes behind each: their parity, or anything
+static Bytes widened(const Bytes &packets, int size, bool parity)
+{
+    Bytes out;
+    for (std::size_t i = 0; i < packets.size(); i += 188) {
+        const std::uint8_t *p = packets.data() + i;
+        out.insert(out.end(), p, p + 188);
+        std::uint8_t more[kMaxParity] = {0x47, 0x47, 0x47};
+        if (parity)
+            makeParity(p, size, more);
+        out.insert(out.end(), more, more + size - 188);
+    }
+    return out;
+}
+
+// As DVB sends it: sequence and sync bytes after EN 300 429, one bit after the other
+static Bytes asSent(const Bytes &packets, int firstPhase)
+{
+    Bytes out = packets;
+    int state[15];
+    for (std::size_t n = 0; n < out.size() / 188; ++n) {
+        const int phase = (static_cast<int>(n) + firstPhase) % 8;
+        if (phase == 0 || n == 0) {
+            static const int start[15] = {1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+            std::copy_n(start, 15, state);
+        }
+        auto byte = [&] {
+            int b = 0;
+            for (int i = 0; i < 8; ++i) {
+                const int bit = state[13] ^ state[14];
+                std::copy_backward(state, state + 14, state + 15);
+                state[0] = bit;
+                b = b * 2 + bit;
+            }
+            return static_cast<std::uint8_t>(b);
+        };
+        if (n == 0)
+            for (int i = 0; i < 188 * phase - (phase ? 1 : 0); ++i)
+                byte();
+        std::uint8_t *p = out.data() + n * 188;
+        if (phase)
+            byte();
+        else
+            p[0] = 0xB8;
+        for (int i = 1; i < 188; ++i)
+            p[i] ^= byte();
+    }
+    return out;
+}
+
+static void testFormats()
+{
+    PART("parity");
+    std::uint8_t packet[208];
+    packet[0] = 0x47;
+    for (int i = 1; i < 188; ++i)
+        packet[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    const std::pair<int, const char *> known[] = {{204, "73d853c1759a5e29ca3a03abd8468aa9"}, {208, "cb675f27695d830f3d2feca431c60a8c62f66bbb"}}; // from the Python package reedsolo
+    std::mt19937 random(7);
+    for (const auto &[size, text] : known) {
+        makeParity(packet, size, packet + 188);
+        CHECK(Bytes(packet + 188, packet + size) == hex(text));
+        CHECK(parityFits(packet, size));
+        const int most = (size - 188) / 2, first = size == 208 ? 1 : 0; // ATSC does not protect the sync byte
+        for (int errors = 0; errors <= most + 4; ++errors)
+            for (int round = 0; round < 20; ++round) {
+                std::uint8_t damaged[208];
+                std::copy_n(packet, size, damaged);
+                std::vector<int> places(static_cast<std::size_t>(size - first));
+                std::iota(places.begin(), places.end(), first);
+                std::shuffle(places.begin(), places.end(), random);
+                for (int i = 0; i < errors; ++i)
+                    damaged[places[static_cast<std::size_t>(i)]] ^= static_cast<std::uint8_t>(1 + random() % 255);
+                Bytes before(damaged, damaged + size);
+                const int n = repairPacket(damaged, size);
+                if (errors <= most)
+                    CHECK(n == errors && std::equal(damaged, damaged + size, packet));
+                else // nothing is changed when it is hopeless
+                    CHECK(n == -1 && std::equal(damaged, damaged + size, before.begin()));
+            }
+    }
+
+    PART("reading");
+    StreamOptions o;
+    o.frames = 60;
+    const Bytes plain = test::makeStream(o);
+    const std::size_t count = plain.size() / 188;
+    const std::string path = test::scratch("format.ts");
+    struct Result { PacketFormat format; std::uint64_t repaired = 0, broken = 0, skipped = 0; Bytes packets; };
+    auto read = [&](const Bytes &data) {
+        test::save(path, data);
+        TsReader r;
+        std::string error;
+        Result out;
+        CHECK(r.open(path, error));
+        while (const std::uint8_t *p = r.next())
+            out.packets.insert(out.packets.end(), p, p + 188);
+        out.format = r.format();
+        out.repaired = r.repairedBytes();
+        out.broken = r.brokenPackets();
+        out.skipped = r.skippedBytes();
+        TsReader again; // at any place, with what the first pass has found
+        CHECK(again.open(path, r.format(), r.runs(), error));
+        for (std::size_t n : {std::size_t{0}, out.packets.size() / 188 - 2, std::size_t{5}, out.packets.size() / 400, std::size_t{13}})
+            for (std::size_t k = 0; k < 2; ++k) {
+                const std::uint8_t *p = k || again.seek(n) ? again.next() : nullptr;
+                CHECK(p && std::memcmp(p, out.packets.data() + (n + k) * 188, 188) == 0);
+            }
+        return out;
+    };
+    for (int size : {204, 208})
+        for (bool parity : {true, false}) {
+            const Result r = read(widened(plain, size, parity));
+            CHECK(r.packets == plain && r.format.size == size && r.format.parity == parity && !r.format.inverted && r.repaired == 0 && r.broken == 0);
+        }
+    {
+        // 5 wrong bytes in every third packet, the sync byte is one of them now and then
+        Bytes damaged = widened(plain, 204, true);
+        for (std::size_t n = 70; n < count; n += 3)
+            for (std::size_t k = 0; k < 5; ++k)
+                damaged[n * 204 + (k * 41 + n) % 204] ^= 0x5A;
+        damaged[90 * 204] = 0x11;
+        Result r = read(damaged);
+        CHECK(r.packets == plain && r.broken == 0 && r.skipped == 0 && r.repaired >= (count - 70) / 3 * 5);
+        for (std::size_t k = 10; k < 60; ++k) // too many: the packet stays as it is
+            damaged[100 * 204 + k] ^= 0x33;
+        r = read(damaged);
+        EQUAL(r.broken, 1);
+        EQUAL(r.packets.size(), plain.size());
+        // The end is torn off behind the last packet
+        Bytes torn = widened(plain, 204, true);
+        torn.resize(torn.size() - 16);
+        CHECK(read(torn).packets == plain);
+    }
+    for (int phase : {0, 1, 5}) {
+        const Bytes sent = asSent(plain, phase);
+        Result r = read(sent);
+        CHECK(r.packets == plain && r.format.size == 188 && r.format.inverted && r.format.randomized);
+        Bytes wide = widened(sent, 204, true);
+        for (std::size_t n = 20; n < count; n += 7)
+            wide[n * 204 + 50 + n % 9] ^= 0x81;
+        r = read(wide);
+        CHECK(r.packets == plain && r.format.size == 204 && r.format.parity && r.format.randomized && r.repaired > 50 && r.broken == 0);
+        // A part is missing: the group of eight has to be found again
+        Bytes hole = sent;
+        hole.erase(hole.begin() + 188 * 100 + 30, hole.begin() + 188 * 103 + 90);
+        r = read(hole);
+        CHECK(r.packets.size() >= plain.size() - 6 * 188 && std::equal(r.packets.end() - 188 * 200, r.packets.end(), plain.end() - 188 * 200));
+    }
+    {
+        Bytes inverted = plain; // only the sync bytes
+        for (std::size_t n = 0; n < count; n += 8)
+            inverted[n * 188] = 0xB8;
+        const Result r = read(inverted);
+        CHECK(r.packets == plain && r.format.inverted && !r.format.randomized);
+    }
+
+    PART("writing");
+    FileIndexPtr f = scan("source.ts", plain);
+    FileSourceOptions keep;
+    keep.stamps = StampMode::Original;
+    for (int size : {188, 192, 204, 208}) {
+        const WriteResult w = writeFile(*openFiles({f}, keep), path, {}, nullptr, size);
+        CHECK(w.ok);
+        const Bytes data = test::load(path);
+        EQUAL(data.size(), count * static_cast<std::size_t>(size));
+        const Result r = read(data);
+        CHECK(r.packets == plain && r.format.size == size && r.format.parity == (size > 192) && r.repaired == 0);
+        if (size == 192) { // the time of arrival goes on evenly
+            bool even = true;
+            for (std::size_t n = 1; n < count; ++n) {
+                auto at = [&](std::size_t k) { return (std::int64_t{data[k * 192]} << 24) | (data[k * 192 + 1] << 16) | (data[k * 192 + 2] << 8) | data[k * 192 + 3]; };
+                even = even && std::abs(at(n) - at(n - 1) - static_cast<std::int64_t>(188 * 8 * 27e6 / o.bitrate)) <= 2;
+            }
+            CHECK(even);
+        }
+        // Everything behind the reader is the same as with 188 bytes
+        FileIndexPtr g = scan("again.ts", data);
+        CHECK(render(single({clipOf(g, 0.5, 2)})) == render(single({clipOf(f, 0.5, 2)})));
+        CHECK(run(*openFiles({g, f}, {})) == run(*openFiles({f, f}, {})));
+    }
+    CHECK(!writeFile(*openFiles({f}, keep), path, {}, nullptr, 200).ok);
+}
+
+// ESCR, TREF and DTS_next_AU move with PTS and DTS
+static void checkClocks(const Demuxed &d, bool timeWindow, bool sameDistance = true)
+{
+    checkClean(d);
+    int splices = 0;
+    bool escr = true, tref = true, next = true, window = true;
+    for (const test::Pes &p : d.pes.at(0x100)) {
+        escr = escr && p.escr >= 0 && std::abs(wrapDiff(p.escr, p.dts * 300 - 1'000'003, kPcrWrap)) <= 600;
+        tref = tref && std::abs(wrapDiff(p.tref, p.dts, kPtsWrap)) <= 1;
+        if (p.nextDts < 0)
+            continue;
+        ++splices;
+        next = next && std::abs(wrapDiff(p.nextDts, p.dts, kPtsWrap) - 3600) <= 1;
+        window = window && p.timeWindow == timeWindow;
+    }
+    CHECK(escr || !sameDistance);
+    CHECK(tref);
+    CHECK(next || !sameDistance);
+    CHECK(window);
+    CHECK(splices >= 4);
+}
+
+static void testClocks()
+{
+    StreamOptions o;
+    o.moreClocks = true;
+    o.frames = 200;
+    o.firstPcr = (300LL << 33) - 60'000'000; // all of them wrap within the file
+    const Bytes stream = test::makeStream(o);
+    PART("the source");
+    checkClocks(test::demux(stream), true);
+    FileIndexPtr f = scan("clocks.ts", stream);
+    PART("packets stay");
+    FileSourceOptions keep;
+    keep.startPcr = 5 * kSecond;
+    checkClocks(test::demux(run(*openFiles({f, f}, keep))), true);
+    keep.rate = RateMode::Variable;
+    checkClocks(test::demux(run(*openFiles({f, f}, keep))), false); // the legal time window was for the old rate
+    keep.rate = RateMode::Constant;
+    keep.bitrate = 3'000'000;
+    checkClocks(test::demux(run(*openFiles({f}, keep))), false);
+    PART("a new multiplex");
+    checkClocks(test::demux(render(single({clipOf(f, 1, 4), clipOf(f, 5, 7)}))), false);
+    // With new places for the DTS of the key frame: a layer still finds its video
+    o.openGop = true;
+    FileIndexPtr g = scan("clocksopen.ts", test::makeStream(o));
+    checkClocks(test::demux(render(single({clipOf(g, 1, 4), clipOf(g, 5, 7)}))), false, false);
 }
 
 static void testScan()
@@ -410,14 +652,6 @@ static void testScan()
     }
     test::save(test::scratch("nothing.ts"), nothing);
     CHECK(!scanFile(test::scratch("nothing.ts"), {}, error) && !error.empty());
-}
-
-static Bytes hex(const char *text)
-{
-    Bytes out;
-    for (; text[0] && text[1]; text += 2)
-        out.push_back(static_cast<std::uint8_t>(std::stoi(std::string(text, 2), nullptr, 16)));
-    return out;
 }
 
 // The stream with another stream type and registration for the video, as if it had another codec
@@ -1750,7 +1984,7 @@ static void testControl()
 int main(int argc, char **argv)
 {
     const std::map<std::string, void (*)()> groups{
-        {"packets", testPackets}, {"reader", testReader}, {"scan", testScan}, {"codecs", testCodecs}, {"layers", testLayers}, {"clock", testClock}, {"recovery", testRecovery}, {"cut", testCut},
+        {"packets", testPackets}, {"reader", testReader}, {"formats", testFormats}, {"scan", testScan}, {"clocks", testClocks}, {"codecs", testCodecs}, {"layers", testLayers}, {"clock", testClock}, {"recovery", testRecovery}, {"cut", testCut},
         {"join", testJoin}, {"merge", testMerge}, {"splice", testSplice}, {"passthrough", testPassThrough}, {"rate", testRate}, {"channels", testChannels}, {"vbr", testVbr}, {"control", testControl}};
     int count = 0;
     for (const auto &g : groups) {

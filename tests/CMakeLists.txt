@@ -1,7 +1,7 @@
 add_executable(tscore_tests TestStream.h TestStream.cpp tests.cpp)
 target_link_libraries(tscore_tests PRIVATE tscore)
 # One test for each group, so that "ctest -j" runs them side by side
-foreach(group packets reader scan codecs layers clock recovery cut join merge splice passthrough rate channels vbr control)
+foreach(group packets reader formats scan codecs layers clock clocks recovery cut join merge splice passthrough rate channels vbr control)
   add_test(NAME ${group} COMMAND tscore_tests ${group})
   set_tests_properties(${group} PROPERTIES TIMEOUT 60)
 endforeach()

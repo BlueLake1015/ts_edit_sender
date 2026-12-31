@@ -149,13 +149,26 @@ void putStamp(Bytes &out, int prefix, std::int64_t t27)
     out.push_back(static_cast<std::uint8_t>(((s << 1) & 0xFE) | 1));
 }
 
-Bytes pes(int id, std::int64_t pts, std::int64_t dts, const Bytes &data)
+Bytes pes(int id, std::int64_t pts, std::int64_t dts, const Bytes &data, bool more = false)
 {
     const bool both = pts != dts;
     Bytes out{0, 0, 1, static_cast<std::uint8_t>(id), 0, 0, 0x84, static_cast<std::uint8_t>(both ? 0xC0 : 0x80), static_cast<std::uint8_t>(both ? 10 : 5)};
     putStamp(out, both ? 3 : 2, pts);
     if (both)
         putStamp(out, 1, dts);
+    if (more) { // ESCR, ES_rate, CRC, and an extension with private data, a counter and TREF
+        const std::int64_t clock = (dts - 1'000'003) % (300LL << 33), base = clock / 300, x = clock % 300;
+        const std::uint64_t bits = (3ull << 46) | (static_cast<std::uint64_t>(base >> 30) << 43) | (1ull << 42) | (static_cast<std::uint64_t>((base >> 15) & 0x7FFF) << 27) | (1ull << 26)
+            | (static_cast<std::uint64_t>(base & 0x7FFF) << 11) | (1ull << 10) | (static_cast<std::uint64_t>(x) << 1) | 1;
+        for (int shift = 40; shift >= 0; shift -= 8)
+            out.push_back(static_cast<std::uint8_t>(bits >> shift));
+        append(out, {0x80, 0x12, 0x35, 0xAA, 0x55, 0xAF});
+        append(out, Bytes(16, 0x5A));
+        append(out, {0x81, 0xC1, 0x86, 0xFE});
+        putStamp(out, 15, dts);
+        out[7] = static_cast<std::uint8_t>(out[7] | 0x33);
+        out[8] = static_cast<std::uint8_t>(out.size() - 9);
+    }
     append(out, data);
     if (id < 0xE0) {
         const std::size_t n = out.size() - 6;
@@ -197,6 +210,7 @@ struct Item
     Bytes data;
     std::size_t sent = 0;
     bool random = false;
+    std::int64_t nextDts = -1;
 };
 
 } // namespace
@@ -246,7 +260,9 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
         item.release = dts - delay;
         item.deadline = dts;
         item.random = p.type == 'I';
-        item.data = pes(0xE0, o.firstPcr + pts, o.firstPcr + dts, picture(p, o.firstNumber + p.display, 2 * (p.display - sequence), frameNum));
+        item.data = pes(0xE0, o.firstPcr + pts, o.firstPcr + dts, picture(p, o.firstNumber + p.display, 2 * (p.display - sequence), frameNum), o.moreClocks);
+        if (o.moreClocks && item.random)
+            item.nextDts = o.firstPcr + dts + kFrame;
         if (p.type != 'B')
             ++frameNum;
         items.push_back(std::move(item));
@@ -351,14 +367,21 @@ Bytes makeStream(const StreamOptions &o, const Filter &filter)
                 p[3] = 0x10;
             } else {
                 const bool start = best && best->sent == 0;
-                std::size_t fields = pcr ? 8 : start && best->random ? 2 : 0;
+                const bool splicing = start && best->nextDts >= 0;
+                const std::size_t before = pcr ? 8 : start && best->random ? 2 : 0;
+                std::size_t fields = before + (splicing ? 12 : 0);
                 const std::size_t n = best ? std::min(best->data.size() - best->sent, 184 - fields) : 0;
                 const std::size_t adaptation = 184 - n;
                 head(best ? best->pid : o.videoPid, start, (adaptation ? 2 : 0) | (n ? 1 : 0));
                 if (adaptation) {
                     p[4] = static_cast<std::uint8_t>(adaptation - 1);
                     if (adaptation > 1)
-                        p[5] = static_cast<std::uint8_t>((pcr ? 0x10 : 0) | (start && best->random ? 0x40 : 0));
+                        p[5] = static_cast<std::uint8_t>((pcr ? 0x10 : 0) | (start && best->random ? 0x40 : 0) | (splicing ? 1 : 0));
+                    if (splicing) { // legal time window, piecewise rate, DTS_next_AU
+                        Bytes e{11, 0xFF, 0x81, 0x23, 0xC0, 0x12, 0x34};
+                        putStamp(e, 3, best->nextDts);
+                        std::copy(e.begin(), e.end(), p + 4 + before);
+                    }
                     if (pcr) {
                         const std::int64_t v = (o.firstPcr + now) % (300LL << 33);
                         const std::int64_t base = v / 300;
@@ -417,6 +440,7 @@ Demuxed demux(const Bytes &s)
     std::map<int, int> last;
     std::map<int, Bytes> open;
     std::map<int, std::uint64_t> openAt;
+    std::map<int, std::pair<std::int64_t, bool>> openSplice;
     auto close = [&](int pid) {
         auto it = open.find(pid);
         if (it == open.end())
@@ -435,10 +459,25 @@ Demuxed demux(const Bytes &s)
                 p.pts = p.dts = stamp(9);
             if (d[7] & 0x40)
                 p.dts = stamp(14);
+            std::size_t at = 9u + (d[7] & 0x80 ? 5 : 0) + (d[7] & 0x40 ? 5 : 0);
+            if (d[7] & 0x20) {
+                std::uint64_t v = 0;
+                for (std::size_t i = 0; i < 6; ++i)
+                    v = (v << 8) | d[at + i];
+                if (!((v >> 42) & 1) || !((v >> 26) & 1) || !((v >> 10) & 1) || !(v & 1))
+                    r.problem = "ESCR without marker bits";
+                p.escr = static_cast<std::int64_t>((((v >> 43) & 7) << 30 | ((v >> 27) & 0x7FFF) << 15 | ((v >> 11) & 0x7FFF)) * 300 + ((v >> 1) & 0x1FF));
+                // What follows is always the same in these streams
+                if (d[at + 6] != 0x80 || d[at + 11] != 0xAF || d[at + 27] != 0x5A || d[at + 31] != 0xFE || (d[at + 32] >> 4) != 15 || header != at + 37)
+                    r.problem = "The PES header is damaged";
+                p.tref = stamp(at + 32);
+            }
             if (length && length + 6 != d.size())
                 r.problem = "PES_packet_length " + std::to_string(length) + " but " + std::to_string(d.size() - 6) + " bytes on PID " + std::to_string(pid);
             p.data.assign(d.begin() + static_cast<std::ptrdiff_t>(std::min(header, d.size())), d.end());
             p.numbers = findMarks(p.data);
+            p.nextDts = openSplice[pid].first;
+            p.timeWindow = openSplice[pid].second;
             for (std::size_t i = 0; i + 6 < p.data.size() && p.type == '?' && d[3] >= 0xE0; ++i)
                 if (!p.data[i] && !p.data[i + 1] && p.data[i + 2] == 1 && ((p.data[i + 3] & 31) == 5 || (p.data[i + 3] & 31) == 1))
                     p.type = (p.data[i + 3] & 31) == 5 ? 'I' : p.data[i + 3] == 1 ? 'B' : 'P';
@@ -482,6 +521,13 @@ Demuxed demux(const Bytes &s)
                 close(pid);
                 open[pid].assign(p + off, p + 188);
                 openAt[pid] = r.packets;
+                openSplice[pid] = {-1, false};
+                if ((p[3] & 0x20) && p[4] > 0 && (p[5] & 1)) {
+                    const std::uint8_t *e = p + 6 + (p[5] & 0x10 ? 6 : 0);
+                    if (e[0] != 11 || (e[1] & 0xE0) != 0xE0 || (e[7] >> 4) != 3 || e[4] != 0xC0)
+                        r.problem = "The adaptation field is damaged";
+                    openSplice[pid] = {(static_cast<std::int64_t>((e[7] >> 1) & 7) << 30) | (e[8] << 22) | ((e[9] >> 1) << 15) | (e[10] << 7) | (e[11] >> 1), (e[2] & 0x80) != 0};
+                }
                 continue;
             }
             const std::size_t start = off + 1u + p[off];

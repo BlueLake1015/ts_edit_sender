@@ -1,5 +1,7 @@
 #include "tscore/TsIndex.h"
 
+#include "PesTools.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -55,12 +57,6 @@ std::string StreamInfo::description() const
 namespace {
 
 constexpr std::size_t kMaxStart = 256 * 1024; // of a picture until its first slice
-
-std::int64_t readStamp(const std::uint8_t *p)
-{
-    return (static_cast<std::int64_t>((p[0] >> 1) & 7) << 30) | (std::int64_t{p[1]} << 22) | (static_cast<std::int64_t>(p[2] >> 1) << 15)
-        | (std::int64_t{p[3]} << 7) | (p[4] >> 1);
-}
 
 bool hasPesExtension(int streamId)
 {
@@ -834,7 +830,7 @@ FileIndexPtr scanFile(const std::string &path, const RecoveryOptions &options, s
     if (!reader.open(path, error)) // from the start again
         return nullptr;
     index->bytes = reader.size();
-    index->packetSize = reader.packetSize();
+    index->format = reader.format();
     if (!scanner.run(progress, cancel))
         return nullptr;
     if (reader.failed()) {
@@ -843,6 +839,8 @@ FileIndexPtr scanFile(const std::string &path, const RecoveryOptions &options, s
     }
     index->runs = reader.runs();
     index->skippedBytes = reader.skippedBytes();
+    index->repairedBytes = reader.repairedBytes();
+    index->brokenPackets = reader.brokenPackets();
     const bool any = std::any_of(index->programs.begin(), index->programs.end(), [](const ProgramInfo &p) { return !p.streams.empty(); });
     if (!any) {
         error = path + " has no program (PAT and PMT are missing)";

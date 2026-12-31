@@ -157,7 +157,7 @@ QImage FramePreview::decode(const Request &r)
     context->thread_type = FF_THREAD_SLICE;
     tse::TsReader reader;
     std::string error;
-    if (!reader.open(r.file->path, r.file->packetSize, r.file->runs, error))
+    if (!reader.open(r.file->path, r.file->format, r.file->runs, error))
         return {};
 
     const std::int64_t wanted = s->units[r.unit].pts;

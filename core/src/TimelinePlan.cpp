@@ -115,7 +115,7 @@ public:
         }
 
         std::string readError;
-        if (!m_reader.open(m_clip.file->path, m_clip.file->packetSize, m_clip.file->runs, readError)) {
+        if (!m_reader.open(m_clip.file->path, m_clip.file->format, m_clip.file->runs, readError)) {
             error = readError;
             return false;
         }

@@ -30,6 +30,7 @@ struct StreamOptions
     std::int64_t firstPcr = 900'000'000;
     int psiVersion = 0;
     bool splice = false;            // SCTE-35 on PID 0x120, pts_time = PTS of picture 100
+    bool moreClocks = false;        // video with ESCR, TREF (the DTS) and, at key frames, DTS_next_AU
     int firstNumber = 0;            // of the pictures and audio frames, to tell streams apart
 };
 
@@ -47,6 +48,8 @@ struct Pes
 {
     std::uint64_t packet = 0;
     std::int64_t pts = -1, dts = -1;
+    std::int64_t escr = -1, tref = -1, nextDts = -1; // the first in 27 MHz
+    bool timeWindow = false;
     Bytes data; // elementary stream
     std::vector<int> numbers; // of the pictures or audio frames in it
     char type = '?';

@@ -35,6 +35,7 @@
     <ClInclude Include="..\core\include\tscore\Clock.h" />
     <ClInclude Include="..\core\include\tscore\EsParser.h" />
     <ClInclude Include="..\core\include\tscore\FileSource.h" />
+    <ClInclude Include="..\core\include\tscore\PacketFormat.h" />
     <ClInclude Include="..\core\include\tscore\PacketSource.h" />
     <ClInclude Include="..\core\include\tscore\Psi.h" />
     <ClInclude Include="..\core\include\tscore\Sender.h" />
@@ -52,6 +53,7 @@
     <ClCompile Include="..\core\src\VideoHeaders.cpp" />
     <ClCompile Include="..\core\src\FileRate.cpp" />
     <ClCompile Include="..\core\src\FileSource.cpp" />
+    <ClCompile Include="..\core\src\PacketFormat.cpp" />
     <ClCompile Include="..\core\src\PacketSource.cpp" />
     <ClCompile Include="..\core\src\Psi.cpp" />
     <ClCompile Include="..\core\src\Sender.cpp" />

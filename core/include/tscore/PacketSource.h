@@ -66,8 +66,9 @@ struct WriteResult
 };
 
 // Writes to a temporary file next to 'path' and renames it at the end, so that a cancelled or
-// failed export never leaves half a file and never destroys an existing one.
+// failed export never leaves half a file and never destroys an existing one. 'packetSize' is one of
+// those of PacketFormat; with 204 and 208 each packet gets its parity.
 WriteResult writeFile(PacketSource &source, const std::string &path, const std::function<void(double)> &progress = {},
-                      const std::atomic<bool> *cancel = nullptr);
+                      const std::atomic<bool> *cancel = nullptr, int packetSize = 188);
 
 } // namespace tse

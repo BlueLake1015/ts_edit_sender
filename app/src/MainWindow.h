@@ -26,8 +26,8 @@ public:
     void openPaths(const QStringList &paths);
     bool saveTo(const QString &path);
     bool openProject(const QString &path);
-    bool exportTo(const QString &path);
-    bool restampTo(const QString &source, const QString &path, const tse::FileSourceOptions &options);
+    bool exportTo(const QString &path, int packetSize = 188);
+    bool restampTo(const QString &source, const QString &path, const tse::FileSourceOptions &options, int packetSize = 188);
     bool loading() const { return !m_pending.isEmpty(); } // the files of a project are still being read
 
     MediaLibrary &library() { return m_library; }

@@ -4,13 +4,33 @@
 
 #include <QBoxLayout>
 #include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTimer>
 
-WriteDialog::WriteDialog(const QString &path, Open open, QWidget *parent)
-    : QDialog(parent), m_path(path), m_cancel(std::make_shared<std::atomic<bool>>(false)), m_progress(std::make_shared<std::atomic<double>>(0.0))
+QString WriteDialog::askForFile(QWidget *parent, const QString &title, const QString &suggestion, int &packetSize)
+{
+    const QStringList filters{tr("Transport stream, 188 byte packets (*.ts)"), tr("M2TS, 192 byte packets with time of arrival (*.m2ts)"),
+                              tr("DVB, ISDB: 204 byte packets with parity (*.ts)"), tr("ATSC: 208 byte packets with parity (*.ts)")};
+    QString filter;
+    const QString path = QFileDialog::getSaveFileName(parent, title, suggestion, filters.join(";;"), &filter);
+    packetSize = packetSizeOf(filter);
+    return path.isEmpty() || !QFileInfo(path).suffix().isEmpty() ? path : path + (packetSize == 192 ? ".m2ts" : ".ts");
+}
+
+int WriteDialog::packetSizeOf(const QString &filter)
+{
+    for (int size : {192, 204, 208})
+        if (filter.contains(QString::number(size)))
+            return size;
+    return 188;
+}
+
+WriteDialog::WriteDialog(const QString &path, Open open, int packetSize, QWidget *parent)
+    : QDialog(parent), m_path(path), m_packetSize(packetSize), m_cancel(std::make_shared<std::atomic<bool>>(false)), m_progress(std::make_shared<std::atomic<double>>(0.0))
 {
     setWindowTitle(tr("Export"));
     setMinimumWidth(460);
@@ -34,12 +54,12 @@ WriteDialog::WriteDialog(const QString &path, Open open, QWidget *parent)
             m_bar->setValue(static_cast<int>(m_progress->load() * 1000));
     });
     timer->start(100);
-    runAsync(this, [path, open = std::move(open), cancel = m_cancel, progress = m_progress] {
+    runAsync(this, [path, packetSize, open = std::move(open), cancel = m_cancel, progress = m_progress] {
         tse::WriteResult r;
         auto source = open(r.error);
         if (!source)
             return r;
-        return tse::writeFile(*source, path.toStdString(), [&](double p) { progress->store(p); }, cancel.get());
+        return tse::writeFile(*source, path.toStdString(), [&](double p) { progress->store(p); }, cancel.get(), packetSize);
     }, [this](const tse::WriteResult &r) { finished(r); });
 }
 
@@ -59,7 +79,7 @@ void WriteDialog::finished(const tse::WriteResult &r)
         return;
     }
     m_bar->setValue(1000);
-    QString text = tr("%1 is finished: %2, %3 MB.").arg(QDir::toNativeSeparators(m_path), timeText(r.duration)).arg(static_cast<double>(r.packets) * 188 / 1e6, 0, 'f', 1);
+    QString text = tr("%1 is finished: %2, %3 MB.").arg(QDir::toNativeSeparators(m_path), timeText(r.duration)).arg(static_cast<double>(r.packets) * m_packetSize / 1e6, 0, 'f', 1);
     if (r.late)
         text += tr("\n%1 packets come up to %2 ms too late for their picture. A higher bitrate avoids that.").arg(r.late).arg(tse::toSeconds(r.maxLate) * 1000, 0, 'f', 1);
     m_text->setText(text);

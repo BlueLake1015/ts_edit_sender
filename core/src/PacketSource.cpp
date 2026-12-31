@@ -1,5 +1,6 @@
 #include "tscore/PacketSource.h"
 
+#include "tscore/PacketFormat.h"
 #include "tscore/TsReader.h"
 
 #include <cstdio>
@@ -9,9 +10,13 @@
 
 namespace tse {
 
-WriteResult writeFile(PacketSource &source, const std::string &path, const std::function<void(double)> &progress, const std::atomic<bool> *cancel)
+WriteResult writeFile(PacketSource &source, const std::string &path, const std::function<void(double)> &progress, const std::atomic<bool> *cancel, int packetSize)
 {
     WriteResult result;
+    if (!packetSizeKnown(packetSize)) {
+        result.error = "Packets have 188, 192, 204 or 208 bytes";
+        return result;
+    }
     const std::string temporary = path + ".part";
     const auto native = [](const std::string &s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); };
     std::FILE *file = openFile(temporary, "wb");
@@ -20,7 +25,7 @@ WriteResult writeFile(PacketSource &source, const std::string &path, const std::
         return result;
     }
     std::vector<std::uint8_t> buffer;
-    constexpr std::size_t kBlock = 188 * 8192;
+    const std::size_t kBlock = static_cast<std::size_t>(packetSize) * 8192;
     buffer.reserve(kBlock);
     const Ticks duration = source.duration();
     bool ok = true;
@@ -30,7 +35,17 @@ WriteResult writeFile(PacketSource &source, const std::string &path, const std::
     };
     TimedPacket packet;
     while (ok && source.next(packet)) {
+        if (packetSize == 192) { // the time of arrival, 30 bits of 27 MHz
+            const std::int64_t arrival = packet.time & 0x3FFFFFFF;
+            for (int shift = 24; shift >= 0; shift -= 8)
+                buffer.push_back(static_cast<std::uint8_t>(arrival >> shift));
+        }
         buffer.insert(buffer.end(), packet.data.begin(), packet.data.end());
+        if (packetSize > 192) {
+            std::uint8_t parity[kMaxParity];
+            makeParity(packet.data.data(), packetSize, parity);
+            buffer.insert(buffer.end(), parity, parity + packetSize - kPacketSize);
+        }
         ++result.packets;
         result.duration = packet.time;
         if (buffer.size() >= kBlock) {
