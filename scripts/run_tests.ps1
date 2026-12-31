@@ -1,5 +1,5 @@
 # Runs the test programs of a folder side by side. The exit code is the number of failed ones.
-param([string]$Folder, [string[]]$Groups = @('packets', 'reader', 'scan', 'clock', 'recovery', 'cut', 'join', 'merge', 'splice', 'passthrough', 'rate', 'channels', 'vbr', 'control', 'ui', 'ui_rates'))
+param([string]$Folder, [string[]]$Groups = @('packets', 'reader', 'scan', 'codecs', 'layers', 'clock', 'recovery', 'cut', 'join', 'merge', 'splice', 'passthrough', 'rate', 'channels', 'vbr', 'control', 'ui', 'ui_rates'))
 $running = @(foreach ($group in ($Groups -split ',')) {
     # Not Start-Process: it loses the exit code of programs that end at once
     $info = New-Object System.Diagnostics.ProcessStartInfo

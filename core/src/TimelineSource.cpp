@@ -205,14 +205,15 @@ private:
             if (!s.keep)
                 return;
             const PesUnit &u = units[s.unit];
-            s.deadline = u.dts != kNoTime ? u.dts + stamps : release + 100 * kMillisecond;
+            const Ticks decoding = s.plan->dts(s.unit);
+            s.deadline = decoding != kNoTime ? decoding + stamps : release + 100 * kMillisecond;
             for (const StreamPlan::Rebuilt &r : s.plan->rebuilt)
                 if (r.unit == s.unit) {
                     rebuilt(pids, s, r, u);
                     s.keep = false;
                     return;
                 }
-            const std::int64_t pts = toPts(u.pts + stamps), dts = toPts(u.dts + stamps);
+            const std::int64_t pts = toPts(u.pts + stamps), dts = toPts(decoding + stamps);
             if ((u.flags & PesUnit::InsertStamps) && insertStamps(pids, s, p, u, pts, dts))
                 return;
             s.patcher.begin(u.rawPts >= 0 && u.pts != kNoTime, pts, u.rawDts >= 0, dts);

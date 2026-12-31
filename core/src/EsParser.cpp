@@ -1,5 +1,6 @@
 #include "tscore/EsParser.h"
 
+#include "BitReader.h"
 #include "tscore/Psi.h"
 
 #include <algorithm>
@@ -16,15 +17,38 @@ const char *codecName(Codec codec)
     case Codec::H264: return "H.264";
     case Codec::Hevc: return "H.265";
     case Codec::Vvc: return "H.266";
+    case Codec::Evc: return "EVC";
+    case Codec::Av1: return "AV1";
+    case Codec::Vc1: return "VC-1";
     case Codec::Avs: return "AVS";
+    case Codec::Avs2: return "AVS2";
+    case Codec::Avs3: return "AVS3";
+    case Codec::Jpeg2000: return "JPEG 2000";
+    case Codec::JpegXs: return "JPEG XS";
+    case Codec::Mpeg2View: return "MPEG-2 second view";
+    case Codec::H264Svc: return "H.264 SVC layer";
+    case Codec::H264Mvc: return "H.264 MVC view";
+    case Codec::H264Mvcd: return "H.264 MVCD view";
+    case Codec::H264View: return "H.264 second view";
+    case Codec::HevcTemporal: return "H.265 temporal layer";
+    case Codec::HevcLayer: return "H.265 enhancement layer";
+    case Codec::HevcTiles: return "H.265 tiles";
+    case Codec::VvcTemporal: return "H.266 temporal layer";
+    case Codec::Lcevc: return "LCEVC enhancement layer";
+    case Codec::AuxVideo: return "Auxiliary video";
     case Codec::MpegAudio: return "MPEG audio";
     case Codec::AacAdts: return "AAC";
     case Codec::AacLatm: return "AAC (LATM)";
+    case Codec::Mpeg4Audio: return "MPEG-4 audio";
+    case Codec::MpegH: return "MPEG-H 3D Audio";
     case Codec::Ac3: return "AC-3";
     case Codec::Eac3: return "E-AC-3";
+    case Codec::Ac4: return "AC-4";
+    case Codec::TrueHd: return "Dolby TrueHD";
     case Codec::Dts: return "DTS";
     case Codec::Lpcm: return "LPCM";
     case Codec::Opus: return "Opus";
+    case Codec::AvsAudio: return "AVS audio";
     case Codec::Smpte302: return "SMPTE 302M";
     case Codec::DvbSubtitle: return "DVB subtitles";
     case Codec::Teletext: return "Teletext";
@@ -41,7 +65,7 @@ const char *codecName(Codec codec)
 
 StreamKind codecKind(Codec codec)
 {
-    if (codec >= Codec::Mpeg1Video && codec <= Codec::Avs)
+    if (codec >= Codec::Mpeg1Video && codec <= Codec::AuxVideo)
         return StreamKind::Video;
     if (codec >= Codec::MpegAudio && codec <= Codec::Smpte302)
         return StreamKind::Audio;
@@ -51,6 +75,8 @@ StreamKind codecKind(Codec codec)
 }
 
 bool codecUsesSections(Codec codec) { return codec == Codec::Scte35 || codec == Codec::PrivateSections; }
+
+bool codecIsLayer(Codec codec) { return codec >= Codec::Mpeg2View && codec <= Codec::AuxVideo; }
 
 Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const std::vector<std::uint8_t> &programDescriptors)
 {
@@ -71,23 +97,63 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
     case 0x0F: return Codec::AacAdts;
     case 0x10: return Codec::Mpeg4Video;
     case 0x11: return Codec::AacLatm;
+    case 0x13: // MPEG-4 systems, DSM-CC and metadata in sections
+    case 0x14:
+    case 0x16:
+    case 0x17:
+    case 0x18:
+    case 0x19: return Codec::PrivateSections;
     case 0x15: return registration(descriptors, "KLVA") ? Codec::Klv : Codec::Id3;
-    case 0x1B:
-    case 0x20: return Codec::H264;
+    case 0x1B: return Codec::H264;
+    case 0x1C: return Codec::Mpeg4Audio;
+    case 0x1E: return Codec::AuxVideo;
+    case 0x1F: return Codec::H264Svc;
+    case 0x20: return Codec::H264Mvc;
+    case 0x21: return Codec::Jpeg2000;
+    case 0x22: return Codec::Mpeg2View;
+    case 0x23: return Codec::H264View;
     case 0x24: return Codec::Hevc;
+    case 0x25: return Codec::HevcTemporal;
+    case 0x26: return Codec::H264Mvcd;
+    case 0x28:
+    case 0x29:
+    case 0x2A:
+    case 0x2B: return Codec::HevcLayer;
+    case 0x2C: return Codec::PrivateSections; // green metadata
+    case 0x2D:
+    case 0x2E: return Codec::MpegH;
+    case 0x2F:
+    case 0x30: return Codec::PrivateSections; // quality metadata, media orchestration
+    case 0x31: return Codec::HevcTiles;
+    case 0x32: return Codec::JpegXs;
     case 0x33: return Codec::Vvc;
-    case 0x42:
-    case 0xD2:
-    case 0xD4: return Codec::Avs;
+    case 0x34: return Codec::VvcTemporal;
+    case 0x35: return Codec::Evc;
+    case 0x36: return Codec::Lcevc;
+    case 0x42: return Codec::Avs;
+    case 0xD2: return Codec::Avs2;
+    case 0xD4: return Codec::Avs3;
+    case 0xD3:
+    case 0xD5: return Codec::AvsAudio;
+    case 0xEA: return Codec::Vc1;
     case 0x80: return hdmv ? Codec::Lpcm : Codec::Mpeg2Video;
     case 0x81: return Codec::Ac3;
-    case 0x82: return hdmv ? Codec::Dts : Codec::PrivateData;
+    case 0x82:
+        if (hdmv)
+            return Codec::Dts;
+        break; // the descriptors may tell
+    case 0x83: return Codec::TrueHd;
     case 0x84:
     case 0x87: return Codec::Eac3;
     case 0x85: return Codec::Dts;
     case 0x86: return hdmv ? Codec::Dts : Codec::Scte35;
     case 0x8A: return Codec::Dts;
     case 0x90: return Codec::PgsSubtitle;
+    case 0xA1:
+    case 0xA2:
+        if (hdmv)
+            return type == 0xA1 ? Codec::Eac3 : Codec::Dts;
+        break;
     default: break;
     }
     if (type != 0x06 && type < 0x80)
@@ -102,6 +168,12 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
         case 0x7A: codec = Codec::Eac3; break;
         case 0x7B: codec = Codec::Dts; break;
         case 0x7C: codec = Codec::AacAdts; break;
+        case 0x7F: // DVB extension
+            if (n && p[0] == 0x15)
+                codec = Codec::Ac4;
+            else if (n && (p[0] == 0x0E || p[0] == 0x21)) // DTS-HD, DTS-UHD
+                codec = Codec::Dts;
+            break;
         case 0x05:
             if (n >= 4) {
                 std::string id(reinterpret_cast<const char *>(p), 4);
@@ -109,6 +181,9 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
                 else if (id == "EAC3") codec = Codec::Eac3;
                 else if (id == "HEVC") codec = Codec::Hevc;
                 else if (id == "VVC ") codec = Codec::Vvc;
+                else if (id == "AV01") codec = Codec::Av1;
+                else if (id == "VC-1") codec = Codec::Vc1;
+                else if (id == "AC-4") codec = Codec::Ac4;
                 else if (id == "Opus") codec = Codec::Opus;
                 else if (id == "BSSD") codec = Codec::Smpte302;
                 else if (id == "KLVA") codec = Codec::Klv;
@@ -122,96 +197,6 @@ Codec codecFromPmt(int type, const std::vector<std::uint8_t> &descriptors, const
 }
 
 namespace {
-
-// Bits of a NAL unit without the emulation prevention bytes
-class BitReader
-{
-public:
-    BitReader(const std::uint8_t *data, std::size_t size, bool nal = true)
-    {
-        m_data.reserve(std::min<std::size_t>(size, 1024));
-        int zeros = 0;
-        for (std::size_t i = 0; i < size && m_data.size() < 1024; ++i) {
-            if (nal && zeros >= 2 && data[i] == 3) {
-                zeros = 0;
-                continue;
-            }
-            zeros = data[i] == 0 ? zeros + 1 : 0;
-            m_data.push_back(data[i]);
-        }
-    }
-    unsigned bits(int n)
-    {
-        unsigned v = 0;
-        while (n-- > 0) {
-            unsigned bit = 0;
-            if (m_pos / 8 < m_data.size())
-                bit = (m_data[m_pos / 8] >> (7 - m_pos % 8)) & 1u;
-            else
-                m_over = true;
-            v = (v << 1) | bit;
-            ++m_pos;
-        }
-        return v;
-    }
-    bool flag() { return bits(1) != 0; }
-    void skip(int n) { m_pos += static_cast<std::size_t>(n); }
-    unsigned ue()
-    {
-        int zeros = 0;
-        while (!flag()) {
-            if (m_over || ++zeros > 31)
-                return 0;
-        }
-        return zeros ? (1u << zeros) - 1 + bits(zeros) : 0;
-    }
-    int se()
-    {
-        unsigned v = ue();
-        return v & 1 ? static_cast<int>((v + 1) / 2) : -static_cast<int>(v / 2);
-    }
-    bool ok() const { return !m_over && m_pos <= m_data.size() * 8; }
-
-private:
-    std::vector<std::uint8_t> m_data;
-    std::size_t m_pos = 0;
-    bool m_over = false;
-};
-
-// Position after the next 00 00 01, or size
-std::size_t nextStartCode(const std::uint8_t *d, std::size_t size, std::size_t from)
-{
-    std::size_t i = from + 2;
-    while (i < size) {
-        const void *hit = std::memchr(d + i, 1, size - i);
-        if (!hit)
-            return size;
-        i = static_cast<std::size_t>(static_cast<const std::uint8_t *>(hit) - d);
-        if (d[i - 1] == 0 && d[i - 2] == 0)
-            return i + 1;
-        ++i;
-    }
-    return size;
-}
-
-// Bytes of the NAL unit that begins at 'at'. 'complete' tells whether its end is in the data.
-std::size_t nalSize(const std::uint8_t *d, std::size_t size, std::size_t at, bool &complete)
-{
-    std::size_t end = nextStartCode(d, size, at);
-    complete = end < size;
-    return (complete ? end - 3 : size) - at;
-}
-
-void setRate(VideoFormat &f, unsigned timeScale, unsigned units)
-{
-    if (!timeScale || !units)
-        return;
-    double fps = static_cast<double>(timeScale) / units;
-    if (fps < 1 || fps > 300)
-        return;
-    f.fpsNum = static_cast<int>(timeScale);
-    f.fpsDen = static_cast<int>(units);
-}
 
 void skipScalingList(BitReader &b, int size)
 {
@@ -237,8 +222,6 @@ const char *h264Profile(int idc)
     }
 }
 
-std::string levelText(int major, int minor) { return minor ? std::to_string(major) + "." + std::to_string(minor) : std::to_string(major); }
-
 constexpr std::size_t kSliceHeader = 32; // enough of a slice for everything read from its header
 
 } // namespace
@@ -250,6 +233,14 @@ bool VideoParser::parse(const std::uint8_t *data, std::size_t size, PictureInfo 
     case Codec::H264: return parseH264(data, size, info);
     case Codec::Hevc: return parseHevc(data, size, info);
     case Codec::Vvc: return parseVvc(data, size, info);
+    case Codec::Evc: return parseEvc(data, size, info);
+    case Codec::Av1: return parseAv1(data, size, info);
+    case Codec::Vc1: return parseVc1(data, size, info);
+    case Codec::Avs:
+    case Codec::Avs2:
+    case Codec::Avs3: return parseAvs(data, size, info);
+    case Codec::Jpeg2000:
+    case Codec::JpegXs: return parseJpeg(data, size, info);
     case Codec::Mpeg1Video:
     case Codec::Mpeg2Video: return parseMpeg2(data, size, info);
     default: return true;
@@ -589,6 +580,7 @@ bool VideoParser::parseHevc(const std::uint8_t *d, std::size_t size, PictureInfo
             const bool irap = type >= 16 && type <= 23, idr = type == 19 || type == 20;
             info.randomAccess = irap;
             info.newSequence = idr || (type >= 16 && type <= 18);
+            info.leadDecodable = type == 6 || type == 7;
             BitReader b(d + at + 2, std::min(n, kSliceHeader) - 2);
             bool firstSlice = b.flag();
             if (irap)
@@ -647,19 +639,6 @@ bool VideoParser::parseHevc(const std::uint8_t *d, std::size_t size, PictureInfo
     return false;
 }
 
-bool VideoParser::parseVvc(const std::uint8_t *d, std::size_t size, PictureInfo &info)
-{
-    for (std::size_t at = nextStartCode(d, size, 0); at + 1 < size; at = nextStartCode(d, size, at)) {
-        const int type = d[at + 1] >> 3;
-        if (type < 12) {
-            info.randomAccess = type >= 7 && type <= 10;
-            info.type = info.randomAccess ? 'I' : 'P';
-            return true;
-        }
-    }
-    return false;
-}
-
 bool VideoParser::parseMpeg2(const std::uint8_t *d, std::size_t size, PictureInfo &info)
 {
     bool sequence = false, gop = false;
@@ -689,12 +668,14 @@ bool VideoParser::parseMpeg2(const std::uint8_t *d, std::size_t size, PictureInf
             m_format.interlaced = !(p[1] & 0x08);
         } else if (code == 0xB8) {
             gop = true;
+            m_closedGop = left >= 4 && (p[3] & 0x40);
         } else if (code == 0x00) {
             if (left < 2)
                 return false;
             const int reference = (p[0] << 2) | (p[1] >> 6);
             const int type = (p[1] >> 3) & 7;
             info.type = type == 1 ? 'I' : type == 2 ? 'P' : 'B';
+            info.leadDecodable = m_closedGop;
             info.randomAccess = info.type == 'I' && (sequence || gop);
             if (gop) { // temporal_reference counts from the start of the group
                 m_gopBase += m_gopMax + 1;

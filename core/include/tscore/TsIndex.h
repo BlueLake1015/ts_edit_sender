@@ -24,7 +24,8 @@ struct PesUnit
         PtsRepaired = 8,  // pts/dts below differ from what is in the file
         DtsRepaired = 16,
         InsertStamps = 32, // the file has no PTS here but should have one
-        Aligned = 64
+        Aligned = 64,
+        LeadDecodable = 128 // if shown before its key frame: does not need the group before
     };
     std::uint64_t packet = 0;     // first packet
     std::uint64_t lastPacket = 0; // last packet of the PID that belongs to it
@@ -143,6 +144,10 @@ FileIndexPtr scanFile(const std::string &path, const RecoveryOptions &options, s
                       const std::atomic<bool> *cancel = nullptr);
 // The same file with other settings for the recovery, without reading it again
 FileIndexPtr recoverClocks(const FileIndex &index, const RecoveryOptions &options);
+
+// When the first picture is shown if decoding starts at a key frame. Pictures shown before the key
+// frame count when none of them needs the group before.
+Ticks firstShown(const StreamInfo &video, std::size_t key);
 
 // Unit of the reference stream where decoding can start: the last one at or before a position
 // (counted from ProgramInfo::origin), or the first one after it. -1: there is none.

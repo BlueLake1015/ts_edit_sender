@@ -44,7 +44,7 @@ bool videoRange(const ProgramInfo &program, const Clip &clip, std::size_t &begin
     if (key < 0)
         return false;
     begin = static_cast<std::size_t>(key);
-    start = s.units[begin].pts;
+    start = firstShown(s, begin);
     end = s.units.size();
     const Ticks half = s.unitDuration / 2;
     if (clip.out != kNoTime && clip.out < program.duration - half) {
@@ -124,8 +124,22 @@ public:
             return false;
         }
 
+        auto packetsOf = [](StreamPlan &p) {
+            const std::vector<PesUnit> &units = p.stream->units;
+            while (p.begin < p.end && !p.keeps(p.begin))
+                ++p.begin;
+            if (p.begin >= p.end) {
+                p.begin = p.end = units.size(); // stays in the PMT but has nothing here
+            } else {
+                p.firstPacket = units[p.begin].packet;
+                p.lastPacket = units[p.end - 1].lastPacket;
+                if (p.stream->kind == StreamKind::Video)
+                    decodingTimes(p);
+            }
+        };
         AudioRest rest;
         std::map<Codec, int> count;
+        std::vector<std::size_t> layers;
         for (const StreamInfo &s : m_program->streams) {
             if (!s.packets || std::find(m_clip.leftOut.begin(), m_clip.leftOut.end(), s.pid) != m_clip.leftOut.end())
                 continue;
@@ -143,20 +157,18 @@ public:
                 const std::pair<Codec, int> key{s.codec, count[s.codec]++};
                 auto before = m_rest.find(key);
                 rest[key] = audioRange(p, before == m_rest.end() ? 0 : before->second);
+            } else if (video && codecIsLayer(s.codec)) {
+                layers.push_back(m_plan.streams.size()); // when the video is known
             } else {
                 otherRange(p);
             }
-            if (!p.byPosition) {
-                while (p.begin < p.end && !p.keeps(p.begin))
-                    ++p.begin;
-                if (p.begin >= p.end)
-                    p.begin = p.end = s.units.size(); // stays in the PMT but has nothing here
-                else {
-                    p.firstPacket = s.units[p.begin].packet;
-                    p.lastPacket = s.units[p.end - 1].lastPacket;
-                }
-            }
+            if (!p.byPosition)
+                packetsOf(p);
             m_plan.streams.push_back(std::move(p));
+        }
+        for (std::size_t i : layers) {
+            layerRange(i);
+            packetsOf(m_plan.streams[i]);
         }
         m_rest = std::move(rest);
         bool any = false;
@@ -203,6 +215,54 @@ private:
                 p.end = i + 1;
                 break;
             }
+    }
+
+    // Pictures that are left out at the start leave their time for decoding to the ones before them.
+    // Otherwise the key frame would be decoded while the clip before still is.
+    static void decodingTimes(StreamPlan &p)
+    {
+        const std::vector<PesUnit> &u = p.stream->units;
+        std::size_t last = p.end;
+        for (std::size_t i = p.begin; i < p.end; ++i)
+            if (!p.keeps(i))
+                last = i;
+        if (last == p.end)
+            return;
+        p.decoding.resize(last + 1 - p.begin);
+        std::size_t slot = last + 1;
+        for (std::size_t i = last + 1; i-- > p.begin;) {
+            p.decoding[i - p.begin] = u[i].dts;
+            if (p.keeps(i))
+                p.decoding[i - p.begin] = std::max(u[i].dts, std::min(u[--slot].dts, u[i].pts));
+        }
+    }
+
+    // A layer has the same pictures as its video: the one before it in the PMT, or the reference
+    void layerRange(std::size_t layer)
+    {
+        StreamPlan &p = m_plan.streams[layer];
+        const StreamPlan *base = nullptr;
+        for (std::size_t i = 0; i < m_plan.streams.size() && (i < layer || !base); ++i) {
+            const StreamPlan &other = m_plan.streams[i];
+            if (other.stream->kind == StreamKind::Video && !codecIsLayer(other.stream->codec) && !other.byPosition)
+                base = &other;
+        }
+        if (!base) { // left out
+            otherRange(p);
+            return;
+        }
+        const std::vector<PesUnit> &u = p.stream->units, &v = base->stream->units;
+        p.begin = p.end = u.size();
+        if (base->begin >= base->end)
+            return;
+        const Ticks half = base->stream->unitDuration / 2;
+        auto at = [&](Ticks time) {
+            return static_cast<std::size_t>(std::find_if(u.begin(), u.end(), [&](const PesUnit &x) { return x.dts > time - half; }) - u.begin());
+        };
+        p.begin = at(v[base->begin].dts);
+        if (base->end < v.size())
+            p.end = at(v[base->end].dts);
+        p.notBefore = base->notBefore;
     }
 
     // Audio frames whose middle is within the clip. At the ends of the clip PES packets are
@@ -377,7 +437,7 @@ void assignPids(TrackPlan &track, PidAllocator &pids, std::vector<std::string> &
     track.pcrPid = slots.empty() ? kNullPid : slots.front().pid;
     for (StreamKind kind : {StreamKind::Audio, StreamKind::Video}) // the video wins
         for (std::size_t i = slots.size(); i-- > 0;)
-            if (slots[i].kind == kind)
+            if (slots[i].kind == kind && !codecIsLayer(slots[i].codec))
                 track.pcrPid = slots[i].pid;
     for (ClipPlan &clip : track.clips)
         clip.pmt.pcrPid = track.pcrPid;
@@ -413,7 +473,7 @@ void addJobs(const TimelinePlan &plan, int passes, std::vector<Job> &jobs)
                         Job job;
                         job.release = std::max(clock.at(u.packet) + shift, blocked);
                         job.end = std::max(clock.at(u.lastPacket) + shift, job.release);
-                        job.deadline = u.dts + shift;
+                        job.deadline = p.dts(i) + shift;
                         job.packets = u.packets;
                         end = std::max(end, job.end);
                         jobs.push_back(job);

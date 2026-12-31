@@ -20,9 +20,9 @@ side into one stream.
 
 | | |
 |---|---|
-| Start of a clip | The key frame at or before the position; decoding cannot start anywhere else. Pictures that refer to the part cut off (open GOP) are left out. |
+| Start of a clip | The key frame at or before the position; decoding cannot start anywhere else. Pictures that refer to the part cut off (open GOP) are left out, and the DTS stays even across the join. |
 | End of a clip | Before a key frame, or with **End with any picture** at any picture. Up to a few pictures more can stay then, because others need them. |
-| Sound | Cut to single frames, so that a join is exact to half a frame (about 10 ms) and does not add up over many joins. For AAC, MPEG audio, AC-3 and E-AC-3; other codecs are cut at PES packets. |
+| Sound | Cut to single frames, so that a join is exact to half a frame (about 10 ms) and does not add up over many joins. For AAC, MPEG audio, AC-3 and E-AC-3; other codecs are cut at PES packets, see [Codecs](#codecs). |
 | Different codecs | Get a PID of their own when they change. Not every receiver follows that; the program says so. |
 | Tables | PAT, PMT and SDT are written anew. EIT, NIT and TDT are left out. |
 | SCTE-35 | `pts_adjustment` is corrected with the time stamps. |
@@ -32,6 +32,30 @@ Ctrl+wheel zoom in the timeline. Edges and clips can be dragged with the mouse.
 
 **New time stamps, CBR or VBR...** in the menu of a file keeps all packets and tables and only writes PCR,
 PTS and DTS anew, from a start value of your choice.
+
+## Codecs
+
+All stream types of H.222.0 / ISO/IEC 13818-1 are recognised, and the usual ones from outside it.
+Nothing is decoded for editing and sending; only the headers are read.
+
+| Video | Key frames, picture size | Picture in the editor |
+|---|---|---|
+| MPEG-1, MPEG-2, H.264, H.265, H.266, EVC, AV1, VC-1, AVS, AVS2, JPEG 2000, JPEG XS | from the stream | if FFmpeg has a decoder for it; H.266 needs FFmpeg 7 |
+| AVS3, MPEG-4 part 2 | key frames only (MPEG-4: from the flags of the transport stream) | as above |
+| Extra layers and views: LCEVC, SVC, MVC, MVCD, 3D views, temporal layers, enhancement layers and tiles of H.265 and H.266, auxiliary video | cut at the same pictures as the video they belong to | the video without the layer |
+
+| Audio | Cut |
+|---|---|
+| MPEG audio, AAC (ADTS, LATM), AC-3, E-AC-3 | to single frames |
+| MPEG-H 3D Audio, AC-4, Dolby TrueHD, DTS, Opus, LPCM, SMPTE 302M, AVS audio, MPEG-4 audio without ADTS or LATM | at PES packets |
+
+Many FFmpeg builds have no decoder for EVC, JPEG XS, AVS2 and AVS3 (they need libxevd, libsvtjpegxs,
+libdavs2 and libuavs3d), and none for most AVS+ streams. The editor then says that the picture
+cannot be decoded; cutting and sending work all the same.
+
+AV1 has to be registered as `AV01` in the PMT, as the AOM specification says. FFmpeg (up to 9.1 at
+least) leaves that out, so AV1 from FFmpeg shows as "Private data". That and any other unknown
+stream is passed on with its PTS and DTS, but without key frames to cut at.
 
 ## Sender
 

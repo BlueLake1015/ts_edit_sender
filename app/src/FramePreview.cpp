@@ -91,6 +91,13 @@ struct Free
     void operator()(SwsContext *p) const { sws_freeContext(p); }
 };
 
+// Codecs that not every FFmpeg from 6.1 on knows
+AVCodecID byName(const char *name)
+{
+    const AVCodecDescriptor *d = avcodec_descriptor_get_by_name(name);
+    return d ? d->id : AV_CODEC_ID_NONE;
+}
+
 AVCodecID codecId(tse::Codec codec)
 {
     switch (codec) {
@@ -100,7 +107,14 @@ AVCodecID codecId(tse::Codec codec)
     case tse::Codec::H264: return AV_CODEC_ID_H264;
     case tse::Codec::Hevc: return AV_CODEC_ID_HEVC;
     case tse::Codec::Vvc: return AV_CODEC_ID_VVC;
+    case tse::Codec::Evc: return byName("evc");
+    case tse::Codec::Av1: return AV_CODEC_ID_AV1;
+    case tse::Codec::Vc1: return AV_CODEC_ID_VC1;
     case tse::Codec::Avs: return AV_CODEC_ID_CAVS;
+    case tse::Codec::Avs2: return AV_CODEC_ID_AVS2;
+    case tse::Codec::Avs3: return AV_CODEC_ID_AVS3;
+    case tse::Codec::Jpeg2000: return AV_CODEC_ID_JPEG2000;
+    case tse::Codec::JpegXs: return byName("jpegxs");
     default: return AV_CODEC_ID_NONE;
     }
 }
@@ -141,8 +155,6 @@ QImage FramePreview::decode(const Request &r)
         return {};
     context->thread_count = 4;
     context->thread_type = FF_THREAD_SLICE;
-    if (avcodec_open2(context.get(), codec, nullptr) < 0)
-        return {};
     tse::TsReader reader;
     std::string error;
     if (!reader.open(r.file->path, r.file->packetSize, r.file->runs, error))
@@ -157,6 +169,20 @@ QImage FramePreview::decode(const Request &r)
         while (first > 0 && !s->units[first].randomAccess())
             --first;
     }
+    std::vector<std::uint8_t> pes;
+    if (tse::readPes(reader, s->pid, s->units[first], pes)) {
+        const std::size_t header = std::min<std::size_t>(s->units[first].headerSize, pes.size());
+        const std::vector<std::uint8_t> setup = tse::decoderSetup(s->codec, pes.data() + header, pes.size() - header);
+        if (!setup.empty()) {
+            context->extradata = static_cast<std::uint8_t *>(av_mallocz(setup.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (!context->extradata)
+                return {};
+            std::copy(setup.begin(), setup.end(), context->extradata);
+            context->extradata_size = static_cast<int>(setup.size());
+        }
+    }
+    if (avcodec_open2(context.get(), codec, nullptr) < 0)
+        return {};
     std::unique_ptr<AVFrame, Free> frame(av_frame_alloc()), best(av_frame_alloc());
     std::unique_ptr<AVPacket, Free> packet(av_packet_alloc());
     bool found = false;
@@ -170,7 +196,6 @@ QImage FramePreview::decode(const Request &r)
             av_frame_unref(frame.get());
         }
     };
-    std::vector<std::uint8_t> pes;
     for (std::size_t i = first; i <= r.unit && !found; ++i) {
         const tse::PesUnit &u = s->units[i];
         if (superseded())
@@ -180,10 +205,10 @@ QImage FramePreview::decode(const Request &r)
             continue;
         if (!tse::readPes(reader, s->pid, u, pes) || pes.size() <= u.headerSize)
             continue;
-        const int size = static_cast<int>(pes.size() - u.headerSize);
-        if (av_new_packet(packet.get(), size) < 0)
+        const std::vector<std::uint8_t> data = tse::decoderData(s->codec, pes.data() + u.headerSize, pes.size() - u.headerSize);
+        if (av_new_packet(packet.get(), static_cast<int>(data.size())) < 0)
             break;
-        std::copy(pes.begin() + u.headerSize, pes.end(), packet->data);
+        std::copy(data.begin(), data.end(), packet->data);
         packet->pts = u.pts;
         packet->dts = u.dts;
         avcodec_send_packet(context.get(), packet.get());

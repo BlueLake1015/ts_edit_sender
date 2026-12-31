@@ -43,11 +43,13 @@
     <ClInclude Include="..\core\include\tscore\TsIndex.h" />
     <ClInclude Include="..\core\include\tscore\TsPacket.h" />
     <ClInclude Include="..\core\include\tscore\TsReader.h" />
+    <ClInclude Include="..\core\src\BitReader.h" />
     <ClInclude Include="..\core\src\PesTools.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\core\src\Clock.cpp" />
     <ClCompile Include="..\core\src\EsParser.cpp" />
+    <ClCompile Include="..\core\src\VideoHeaders.cpp" />
     <ClCompile Include="..\core\src\FileRate.cpp" />
     <ClCompile Include="..\core\src\FileSource.cpp" />
     <ClCompile Include="..\core\src\PacketSource.cpp" />

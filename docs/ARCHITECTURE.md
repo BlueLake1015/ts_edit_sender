@@ -30,12 +30,27 @@ A PTS or DTS becomes a time through its distance to the PCR at its packet. If th
 stamps are replaced by the time of the frame before plus its duration, and by the picture order
 for the PTS.
 
+## Codecs
+
+`codecFromPmt()` gives the codec from stream type and descriptors. `VideoParser` reads just enough of
+each picture to know whether decoding can start there: `EsParser.cpp` has MPEG-2, H.264 and H.265,
+`VideoHeaders.cpp` all others. Without a parser the random access flag of the transport stream counts.
+`decoderData()` takes out what only transport streams have, before a decoder gets the picture.
+
 ## Cutting and multiplexing
 
 A clip keeps each packet's time relative to its first picture. Joining puts these times one after
 the other. At a join the sound of the first clip and the pictures of the second one overlap in the
 multiplex, since video is sent earlier than audio; both clips are therefore read at the same time.
 On one PID a clip only starts when the one before is complete.
+
+Pictures shown before the key frame of a clip stay if none of them needs the group before
+(`firstShown()`); else they are left out, and the key frame gets the last of their times for decoding
+(`StreamPlan::decoding`). Without that its DTS would be before the end of the clip in front of it.
+
+A layer (`codecIsLayer()`: LCEVC, SVC, more views, temporal layers...) is never the stream that
+decides about cuts. It gets the units whose DTS are those of its video. Streams of unknown types are
+treated as data: PTS and DTS keep their distance, whatever is inside.
 
 For every packet slot of the output the multiplexer takes, in this order: tables that are due, a
 PCR that is due, the packet whose frame has to be decoded first among those that may be sent

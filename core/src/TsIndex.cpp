@@ -354,6 +354,8 @@ private:
             unit.flags |= PesUnit::RandomAccess;
         if (info.newSequence)
             unit.flags |= PesUnit::NewSequence;
+        if (info.leadDecodable)
+            unit.flags |= PesUnit::LeadDecodable;
         if (info.hasOrder) {
             unit.flags |= PesUnit::HasOrder;
             unit.order = static_cast<std::int32_t>(info.order);
@@ -652,8 +654,13 @@ void recoverStream(StreamInfo &s, const ClockMap &clock, const RecoveryOptions &
     if (s.kind != StreamKind::Video && s.kind != StreamKind::Audio) {
         // Subtitles and data come when they come: only onto the common clock
         for (PesUnit &u : s.units) {
-            if (u.rawPts >= 0)
-                u.pts = u.dts = clock.resolve(u.rawPts, u.packet);
+            if (u.rawPts < 0)
+                continue;
+            u.pts = u.dts = clock.resolve(u.rawPts, u.packet);
+            // It may be a video that is not known: the DTS keeps its distance
+            const Ticks delay = u.rawDts >= 0 ? wrapDiff(u.rawPts, u.rawDts, kPtsWrap) * 300 : 0;
+            if (delay > 0 && delay <= 10 * kSecond)
+                u.dts -= delay;
         }
         return;
     }
@@ -720,10 +727,16 @@ void recoverProgram(ProgramInfo &p, const RecoveryOptions &options, std::vector<
 {
     const std::string label = "Program " + std::to_string(p.number) + ": ";
     p.reference = -1;
-    for (StreamKind kind : {StreamKind::Video, StreamKind::Audio})
+    auto choose = [&](auto suits) {
         for (std::size_t i = 0; i < p.streams.size() && p.reference < 0; ++i)
-            if (p.streams[i].kind == kind && !p.streams[i].units.empty())
+            if (!p.streams[i].units.empty() && suits(p.streams[i]))
                 p.reference = static_cast<int>(i);
+    };
+    choose([](const StreamInfo &s) { return s.kind == StreamKind::Video && !codecIsLayer(s.codec); });
+    choose([](const StreamInfo &s) { // a layer whose video is missing
+        return codecIsLayer(s.codec) && std::any_of(s.units.begin(), s.units.end(), [](const PesUnit &u) { return u.randomAccess(); });
+    });
+    choose([](const StreamInfo &s) { return s.kind == StreamKind::Audio; });
     for (StreamInfo &s : p.streams)
         findDurations(s);
     p.clock = ClockMap{};
@@ -769,9 +782,10 @@ void recoverProgram(ProgramInfo &p, const RecoveryOptions &options, std::vector<
     p.duration = 0;
     if (const StreamInfo *s = p.referenceStream()) {
         Ticks begin = kNoTime, end = kNoTime;
-        for (const PesUnit &u : s->units) {
+        for (std::size_t i = 0; i < s->units.size(); ++i) {
+            const PesUnit &u = s->units[i];
             if (begin == kNoTime && (s->kind != StreamKind::Video || u.randomAccess()))
-                begin = u.pts;
+                begin = firstShown(*s, i);
             end = std::max(end, u.pts + s->durationOf(u));
         }
         if (begin == kNoTime) {
@@ -847,6 +861,22 @@ FileIndexPtr recoverClocks(const FileIndex &index, const RecoveryOptions &option
     return copy;
 }
 
+Ticks firstShown(const StreamInfo &video, std::size_t key)
+{
+    const std::vector<PesUnit> &u = video.units;
+    Ticks first = u[key].pts;
+    if (video.kind != StreamKind::Video)
+        return first;
+    for (std::size_t i = key + 1; i < u.size() && !u[i].randomAccess(); ++i) {
+        if (u[i].pts >= u[key].pts)
+            continue;
+        if (!(u[i].flags & PesUnit::LeadDecodable))
+            return u[key].pts;
+        first = std::min(first, u[i].pts);
+    }
+    return first;
+}
+
 std::ptrdiff_t keyUnitBefore(const ProgramInfo &program, Ticks position)
 {
     const StreamInfo *s = program.referenceStream();
@@ -858,7 +888,7 @@ std::ptrdiff_t keyUnitBefore(const ProgramInfo &program, Ticks position)
         const PesUnit &u = s->units[i];
         if (s->kind == StreamKind::Video && !u.randomAccess())
             continue;
-        if (u.pts > limit)
+        if (firstShown(*s, i) > limit)
             break;
         best = static_cast<std::ptrdiff_t>(i);
     }
@@ -872,7 +902,7 @@ std::ptrdiff_t keyUnitAfter(const ProgramInfo &program, Ticks position)
         return -1;
     const Ticks limit = program.origin + position + s->unitDuration / 2;
     for (std::size_t i = 0; i < s->units.size(); ++i)
-        if ((s->kind != StreamKind::Video || s->units[i].randomAccess()) && s->units[i].pts > limit)
+        if ((s->kind != StreamKind::Video || s->units[i].randomAccess()) && firstShown(*s, i) > limit)
             return static_cast<std::ptrdiff_t>(i);
     return -1;
 }

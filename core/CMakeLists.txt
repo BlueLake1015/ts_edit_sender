@@ -12,7 +12,9 @@ add_library(tscore STATIC
   include/tscore/TsPacket.h
   include/tscore/TsReader.h
   src/Clock.cpp
+  src/BitReader.h
   src/EsParser.cpp
+  src/VideoHeaders.cpp
   src/FileRate.cpp
   src/FileSource.cpp
   src/PacketSource.cpp

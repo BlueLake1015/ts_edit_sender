@@ -78,9 +78,9 @@ void ScrubBar::setProgram(const tse::ProgramInfo *program)
     m_keys.clear();
     m_duration = program ? program->duration : 0;
     if (const tse::StreamInfo *s = program ? program->referenceStream() : nullptr; s && s->kind == tse::StreamKind::Video)
-        for (const tse::PesUnit &u : s->units)
-            if (u.randomAccess())
-                m_keys.push_back(u.pts - program->origin);
+        for (std::size_t i = 0; i < s->units.size(); ++i)
+            if (s->units[i].randomAccess())
+                m_keys.push_back(tse::firstShown(*s, i) - program->origin);
     update();
 }
 
@@ -320,7 +320,7 @@ void Monitor::step(int direction, bool key)
     if (key) {
         const std::ptrdiff_t unit = direction > 0 ? tse::keyUnitAfter(*p, m_position) : tse::keyUnitBefore(*p, m_position - s->unitDuration);
         if (unit >= 0)
-            seek(s->units[static_cast<std::size_t>(unit)].pts - p->origin);
+            seek(tse::firstShown(*s, static_cast<std::size_t>(unit)) - p->origin);
     } else {
         seek(m_position + direction * s->unitDuration + s->unitDuration / 8);
     }

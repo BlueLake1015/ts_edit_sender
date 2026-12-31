@@ -72,6 +72,8 @@ struct StreamPlan
         Ticks pts = 0;
     };
     std::vector<Rebuilt> rebuilt; // audio at the ends of the clip
+    std::vector<Ticks> decoding;  // new DTS of the first units, when pictures between them are left out
+    Ticks dts(std::size_t unit) const { return unit >= begin && unit - begin < decoding.size() ? decoding[unit - begin] : stream->units[unit].dts; }
     bool keeps(std::size_t unit) const
     {
         return unit >= begin && unit < end && (notBefore == kNoTime || stream->units[unit].pts >= notBefore);

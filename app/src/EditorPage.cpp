@@ -302,7 +302,7 @@ void EditorPage::split()
     const tse::ProgramInfo &p = c.file->programs[static_cast<std::size_t>(c.program)];
     const std::ptrdiff_t key = tse::keyUnitBefore(p, m_monitor->position());
     if (key >= 0)
-        m_document.split(m_timeline->track(), m_timeline->clip(), p.referenceStream()->units[static_cast<std::size_t>(key)].pts - p.origin);
+        m_document.split(m_timeline->track(), m_timeline->clip(), tse::firstShown(*p.referenceStream(), static_cast<std::size_t>(key)) - p.origin);
 }
 
 void EditorPage::removeClip()

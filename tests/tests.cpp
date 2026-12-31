@@ -412,6 +412,231 @@ static void testScan()
     CHECK(!scanFile(test::scratch("nothing.ts"), {}, error) && !error.empty());
 }
 
+static Bytes hex(const char *text)
+{
+    Bytes out;
+    for (; text[0] && text[1]; text += 2)
+        out.push_back(static_cast<std::uint8_t>(std::stoi(std::string(text, 2), nullptr, 16)));
+    return out;
+}
+
+// The stream with another stream type and registration for the video, as if it had another codec
+static test::Filter retyped(int type, const char *registration = nullptr)
+{
+    return [=](std::uint64_t, std::uint8_t *p) {
+        if (packetPid(p) != 0x1000 || !packetUnitStart(p))
+            return true;
+        const std::size_t size = 3 + (((p[6] & 15u) << 8) | p[7]);
+        std::optional<Pmt> pmt = parsePmt(Section(p + 5, p + 5 + size));
+        CHECK(pmt.has_value());
+        pmt->streams[0].type = type;
+        if (registration)
+            pmt->streams[0].descriptors = {5, 4, std::uint8_t(registration[0]), std::uint8_t(registration[1]), std::uint8_t(registration[2]), std::uint8_t(registration[3])};
+        std::vector<Packet> packets;
+        packetizeSection(buildPmt(*pmt), 0x1000, packets);
+        setPacketCc(packets[0].data(), packetCc(p));
+        std::copy(packets[0].begin(), packets[0].end(), p);
+        return true;
+    };
+}
+
+// Each picture has the distance between DTS and PTS that it has in the source, and the DTS never goes back
+static void checkDistances(const Demuxed &source, const Demuxed &d, int pid = 0x100)
+{
+    std::map<int, std::int64_t> distance;
+    for (const test::Pes &p : source.pes.at(0x100))
+        distance[p.numbers.at(0)] = p.pts - p.dts;
+    const auto &pes = d.pes.at(pid);
+    bool same = true, forward = true;
+    for (std::size_t i = 0; i < pes.size(); ++i) {
+        same = same && std::abs(pes[i].pts - pes[i].dts - distance[pes[i].numbers.at(0)]) <= 1;
+        forward = forward && (i == 0 || wrapDiff(pes[i].dts, pes[i - 1].dts, kPtsWrap) > 0);
+    }
+    CHECK(same);
+    CHECK(forward);
+}
+
+struct Header
+{
+    Codec codec;
+    const char *data;
+    int width, height, depth;
+    double fps;
+    bool interlaced, key;
+};
+
+static void testCodecs()
+{
+    PART("stream types of H.222.0");
+    const std::map<int, Codec> types{
+        {0x01, Codec::Mpeg1Video}, {0x02, Codec::Mpeg2Video}, {0x03, Codec::MpegAudio}, {0x04, Codec::MpegAudio}, {0x0F, Codec::AacAdts}, {0x10, Codec::Mpeg4Video},
+        {0x11, Codec::AacLatm}, {0x1B, Codec::H264}, {0x1C, Codec::Mpeg4Audio}, {0x1E, Codec::AuxVideo}, {0x1F, Codec::H264Svc}, {0x20, Codec::H264Mvc},
+        {0x21, Codec::Jpeg2000}, {0x22, Codec::Mpeg2View}, {0x23, Codec::H264View}, {0x24, Codec::Hevc}, {0x25, Codec::HevcTemporal}, {0x26, Codec::H264Mvcd},
+        {0x28, Codec::HevcLayer}, {0x29, Codec::HevcLayer}, {0x2A, Codec::HevcLayer}, {0x2B, Codec::HevcLayer}, {0x2D, Codec::MpegH}, {0x2E, Codec::MpegH},
+        {0x31, Codec::HevcTiles}, {0x32, Codec::JpegXs}, {0x33, Codec::Vvc}, {0x34, Codec::VvcTemporal}, {0x35, Codec::Evc}, {0x36, Codec::Lcevc}};
+    for (const auto &[type, codec] : types) {
+        CHECK(codecFromPmt(type, {}, {}) == codec);
+        CHECK(codecKind(codec) == (type == 3 || type == 4 || type == 0x0F || type == 0x11 || type == 0x1C || type == 0x2D || type == 0x2E ? StreamKind::Audio : StreamKind::Video));
+        CHECK(std::string(codecName(codec)) != "Unknown");
+    }
+    for (int type : {0x05, 0x13, 0x14, 0x16, 0x2C, 0x2F, 0x30}) // tables, not PES packets
+        CHECK(codecUsesSections(codecFromPmt(type, {}, {})));
+    CHECK(codecFromPmt(0x7E, {}, {}) == Codec::Unknown);
+    CHECK(codecFromPmt(0x06, {5, 4, 'A', 'V', '0', '1'}, {}) == Codec::Av1);
+    CHECK(codecFromPmt(0x06, {0x7F, 2, 0x15, 0}, {}) == Codec::Ac4);
+    CHECK(codecFromPmt(0xEA, {5, 4, 'V', 'C', '-', '1'}, {}) == Codec::Vc1);
+    CHECK(codecFromPmt(0x83, {}, {}) == Codec::TrueHd);
+    CHECK(codecFromPmt(0x82, {}, {5, 4, 'H', 'D', 'M', 'V'}) == Codec::Dts && codecFromPmt(0x82, {}, {}) == Codec::PrivateData);
+
+    PART("headers"); // the first bytes of pictures from real encoders; JPEG 2000 and AVS2 made by hand
+    const Header headers[] = {
+        {Codec::Vvc, "0000000100a1a80000000100a18800000001007900ab022380000080140805a46a00737ffac21365630408270032831610860c442064883521e8f56a4bc926a4b2445a88bc449a88914911264889351964842d4217842f56a4bc97a865062c4031620204204040a8408081a4204040b1020204410102c820204840419020442040b2102048810682049041c20c81168412421c43425c000001003a00", 640, 360, 8, 0, false, true},
+        {Codec::Vvc, "0000000100a1280000000100a22800000001008a06f982a0000001001280aabbcc", 0, 0, 8, 0, false, false},
+        {Codec::Evc, "00000015320080000000000000000000200b080485b0001500000000043400fb0000000006040010203040", 352, 288, 10, 0, false, true},
+        {Codec::Evc, "000001480200d87012ccd2e7fab9665a81d383a4738e0cfa", 0, 0, 8, 0, false, false},
+        {Codec::Av1, "000001080200000d2627fb3895f200800000013010008580808204102fbc080f800bc0d9952b32a3bfb21fad792edc630c373c4b3c2aa1a48624d0ef", 640, 360, 8, 0, false, true},
+        {Codec::Av1, "12000a0c0200000d2627fb3895f200803204100085808082", 640, 360, 8, 0, false, true},
+        {Codec::Av1, "000001302810004000003d0fc1020810403f78000c00e374", 0, 0, 8, 0, false, false},
+        {Codec::Vc1, "0000010fdbfe3bf21bca3bf886f180c90a2ca62727040000010e1adff8400000010db41080b9c8908458000128", 1920, 1080, 8, 30000.0 / 1001, true, true},
+        {Codec::Vc1, "0000010fd3fe15f0ef8a15f83be313e00000010e4a27c00000010dc0400000", 704, 480, 8, 0, false, true},
+        {Codec::Vc1, "0000010d1150001ee409d3894c2f195612f22cd246b399ce", 0, 0, 8, 0, false, false},
+        {Codec::Avs, "000001b048410f0021c24cc513d800200fd880000001b3ffffff400884060000010020a9fd4ba85927838a", 1920, 1080, 8, 25, true, true},
+        {Codec::Avs, "000001b6ffffff408c4011800000010020a80003adfb0240", 0, 0, 8, 0, false, false},
+        {Codec::Avs2, "000001b022508f0021c1489800000554000001b30000000000", 3840, 2160, 10, 50, false, true},
+        {Codec::Avs3, "000001b02050000000000000000000000001b30000000000", 0, 0, 8, 0, false, true},
+        {Codec::Jpeg2000, "656c736d6672617403e975306272617400000000000000006669656c020174636f640000000062636f6c0100ff4fff51002f0000000007800000021c0000000000000000000007800000021c0000000000000000000301010101010101ff52000c", 1920, 1080, 8, 30000.0 / 1001, true, true},
+        {Codec::JpegXs, "000000236a786573003d09000100001900000000000000000000000000000000000000ff10ff5000040080ff12001a000040000000000001000100000000040304081484005240ff13000808", 256, 256, 8, 25, false, true},
+    };
+    for (const Header &h : headers) {
+        const Bytes data = hex(h.data);
+        VideoParser parser(h.codec);
+        PictureInfo info;
+        CHECK(parser.supported());
+        const bool found = parser.parse(data.data(), data.size(), info);
+        const VideoFormat &f = parser.format();
+        if (!found || f.width != h.width || f.height != h.height || f.bitDepth != h.depth || std::abs(f.fps() - h.fps) > 0.001 || f.interlaced != h.interlaced || info.randomAccess != h.key) {
+            std::printf("%s %.40s: found %d, %dx%d, %d bit, %.3f fps, interlaced %d, key %d\n", codecName(h.codec), h.data, found, f.width, f.height, f.bitDepth, f.fps(), f.interlaced, info.randomAccess);
+            CHECK(!"header");
+        }
+        for (std::size_t n = 0; n < data.size(); ++n) { // torn off anywhere: no crash, and no key frame that is none
+            VideoParser part(h.codec);
+            PictureInfo i;
+            const Bytes piece(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(n));
+            if (part.parse(piece.data(), piece.size(), i) && i.randomAccess)
+                CHECK(h.key);
+            decoderData(h.codec, piece.data(), piece.size());
+            decoderSetup(h.codec, piece.data(), piece.size());
+        }
+    }
+
+    PART("data for decoders");
+    // AV1 with start codes and escaped bytes, and the same with lengths
+    const Bytes code = hex("0000010802000003010d00000130100000030005"), plain = hex("0a05020000010d32051000000005");
+    CHECK(decoderData(Codec::Av1, code.data(), code.size()) == plain);
+    CHECK(decoderData(Codec::Av1, plain.data(), plain.size()) == plain);
+    const Bytes xs = hex("0000000a6a7865730000ff10ff50");
+    CHECK(decoderData(Codec::JpegXs, xs.data(), xs.size()) == hex("ff10ff50"));
+    const Bytes vc1 = hex("0000010fdbfe0000010e1adf0000010db410");
+    CHECK(decoderSetup(Codec::Vc1, vc1.data(), vc1.size()) == hex("0000010fdbfe0000010e1adf"));
+
+    PART("time stamps of every codec");
+    StreamOptions o;
+    o.frames = 200;
+    const Demuxed source = test::demux(test::makeStream(o));
+    struct Label { int type; const char *registration; };
+    for (const Label &l : {Label{0x7E, nullptr}, Label{0x35, nullptr}, Label{0x33, nullptr}, Label{0x36, nullptr}, Label{0x1F, nullptr}, Label{0xEA, "VC-1"}, Label{0x06, "AV01"}, Label{0x06, "????"}}) {
+        FileIndexPtr f = scan("codec" + std::to_string(l.type) + ".ts", test::makeStream(o, retyped(l.type, l.registration)));
+        const StreamInfo &s = f->programs[0].streams[0];
+        EQUAL(s.type, l.type);
+        EQUAL(std::count_if(s.units.begin(), s.units.end(), [](const PesUnit &u) { return u.randomAccess(); }), 8);
+        FileSourceOptions keep;
+        keep.stamps = StampMode::Continuous;
+        Demuxed d = test::demux(run(*openFiles({f, f}, keep)));
+        EQUAL(d.pes.at(0x100).size(), 400);
+        checkDistances(source, d);
+        d = test::demux(render(single({clipOf(f, 1, 3), clipOf(f, 5, 7)})));
+        checkClean(d);
+        checkDistances(source, d);
+        const std::vector<int> n = numbers(d, 0x100);
+        if (s.kind == StreamKind::Video)
+            CHECK(n.size() == 100 && n[0] == 25 && n[50] == 125);
+        else
+            CHECK(n.size() >= 90);
+    }
+}
+
+// The video again on PID 0x110, as a layer of another type
+static Bytes withLayer(const Bytes &stream, int type)
+{
+    Bytes out;
+    int cc = 0;
+    for (std::size_t i = 0; i + kPacketSize <= stream.size(); i += kPacketSize) {
+        Packet p;
+        std::copy_n(stream.begin() + static_cast<std::ptrdiff_t>(i), kPacketSize, p.begin());
+        if (packetPid(p.data()) == 0x1000) {
+            std::optional<Pmt> pmt = parsePmt(Section(p.begin() + 5, p.begin() + 5 + 3 + (((p[6] & 15) << 8) | p[7])));
+            pmt->streams.push_back({type, 0x110, {}});
+            std::vector<Packet> packets;
+            packetizeSection(buildPmt(*pmt), 0x1000, packets);
+            setPacketCc(packets[0].data(), packetCc(p.data()));
+            p = packets[0];
+        }
+        out.insert(out.end(), p.begin(), p.end());
+        if (packetPid(p.data()) != 0x100 || !packetHasPayload(p.data()))
+            continue;
+        removePcr(p.data());
+        setPacketPid(p.data(), 0x110);
+        setPacketCc(p.data(), cc++);
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
+static void testLayers()
+{
+    StreamOptions o;
+    o.openGop = true;
+    for (int type : {0x36, 0x1F, 0x20, 0x25, 0x28, 0x34}) {
+        PART("a layer has the same pictures as its video");
+        FileIndexPtr f = scan("layer.ts", withLayer(test::makeStream(o), type));
+        const ProgramInfo &program = f->programs[0];
+        EQUAL(program.referenceStream()->pid, 0x100);
+        CHECK(codecIsLayer(program.stream(0x110)->codec));
+        for (bool exact : {false, true}) {
+            const Demuxed d = test::demux(render(single({clipOf(f, 2.1, 4.3, exact), clipOf(f, 5, 7.5, exact), clipOf(f, 0, 1.2, exact)})));
+            checkClean(d);
+            const auto &video = d.pes.at(0x100), &layer = d.pes.at(0x110);
+            CHECK(numbers(d, 0x100) == numbers(d, 0x110));
+            bool same = video.size() == layer.size();
+            for (std::size_t i = 0; same && i < video.size(); ++i)
+                same = video[i].pts == layer[i].pts && video[i].dts == layer[i].dts;
+            CHECK(same);
+        }
+    }
+
+    PART("pictures before a key frame");
+    StreamInfo s;
+    s.kind = StreamKind::Video;
+    s.unitDuration = test::kFrame;
+    const int shown[] = {3, 1, 2, 4, 7, 5, 6, 8}; // key frames: 3 and 7
+    for (int i = 0; i < 8; ++i) {
+        PesUnit u;
+        u.pts = shown[i] * test::kFrame;
+        u.flags = i % 4 == 0 ? PesUnit::RandomAccess : i < 4 || i == 5 ? PesUnit::LeadDecodable : 0;
+        s.units.push_back(u);
+    }
+    EQUAL(firstShown(s, 0), test::kFrame);     // all of them can be decoded
+    EQUAL(firstShown(s, 4), 7 * test::kFrame); // one cannot
+    ProgramInfo p;
+    p.streams.push_back(s);
+    p.reference = 0;
+    p.origin = test::kFrame;
+    EQUAL(keyUnitBefore(p, 0), 0);
+    EQUAL(keyUnitBefore(p, 5 * test::kFrame), 0);
+    EQUAL(keyUnitBefore(p, 6 * test::kFrame), 4);
+    EQUAL(keyUnitAfter(p, 0), 4);
+}
+
 static void testClock()
 {
     std::mt19937 random(3);
@@ -704,6 +929,8 @@ static void testCut()
     for (std::size_t i = 1; i < shown.size(); ++i)
         complete = complete && std::abs(shown[i] - shown[i - 1] - 3600) <= 1;
     CHECK(complete);
+    // The key frame takes the time for decoding of the pictures left out: no step back at the join
+    checkVideo(d, 0x100, shown.size());
 
     PART("audio frames that are spread over PES packets");
     o.openGop = false;
@@ -1523,7 +1750,7 @@ static void testControl()
 int main(int argc, char **argv)
 {
     const std::map<std::string, void (*)()> groups{
-        {"packets", testPackets}, {"reader", testReader}, {"scan", testScan}, {"clock", testClock}, {"recovery", testRecovery}, {"cut", testCut},
+        {"packets", testPackets}, {"reader", testReader}, {"scan", testScan}, {"codecs", testCodecs}, {"layers", testLayers}, {"clock", testClock}, {"recovery", testRecovery}, {"cut", testCut},
         {"join", testJoin}, {"merge", testMerge}, {"splice", testSplice}, {"passthrough", testPassThrough}, {"rate", testRate}, {"channels", testChannels}, {"vbr", testVbr}, {"control", testControl}};
     int count = 0;
     for (const auto &g : groups) {
